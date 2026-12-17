@@ -56,25 +56,7 @@ struct PlayerActionBarSettingsPage: View {
                     Text("可添加的实用小功能（\(availableItems.count) 项）")
                 }
 
-                Section("快捷方案与重置") {
-                    Button {
-                        settings.playerActionBarItems = PlayerActionBarItem.defaultItems
-                        ToastCenter.shared.show("已切换为经典默认功能栏（4 项）")
-                    } label: {
-                        Label("经典默认版（评论 / 队列 / 歌词 / 专业音效）", systemImage: "sparkles")
-                    }
-                    Button {
-                        settings.playerActionBarItems = [.audioStudio, .queue, .lyrics]
-                        ToastCenter.shared.show("已切换为极简纯净功能栏（3 项）")
-                    } label: {
-                        Label("极简纯净版（音效 / 队列 / 歌词）", systemImage: "circle.grid.2x2")
-                    }
-                    Button {
-                        settings.playerActionBarItems = [.audioStudio, .abLoop, .playbackSpeed, .queue, .lyrics]
-                        ToastCenter.shared.show("已切换为发烧调音功能栏（5 项）")
-                    } label: {
-                        Label("发烧调音版（音效 / A-B 循环 / 倍速 / 队列 / 歌词）", systemImage: "slider.horizontal.3")
-                    }
+                Section("重置") {
                     Button(role: .destructive) {
                         settings.resetPlayerActionBarItems()
                         ToastCenter.shared.show("已恢复默认功能栏布局")

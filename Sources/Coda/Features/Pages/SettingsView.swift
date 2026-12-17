@@ -10,7 +10,6 @@ enum SettingsPage: Hashable {
     #endif
     case audioAndCache
     case autoMix
-    case audioStudio
     case playerActionBar
     case customSources
     case plugins
@@ -25,6 +24,7 @@ enum SettingsPage: Hashable {
 struct SettingsView: View {
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
     @ObservedObject private var settings = SettingsManager.shared
+    @State private var showsStudioSheet = false
     #if os(iOS)
     /// Edit mode for the Form, read by the account cards.
     @State private var editMode: EditMode = .inactive
@@ -39,6 +39,10 @@ struct SettingsView: View {
                 .accessibilityIdentifier("settingsForm")
         }
         .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
+        .sheet(isPresented: $showsStudioSheet) {
+            AudioStudioSheet(initialTab: .effects)
+                .environmentObject(PlayerService.shared)
+        }
     }
 
     private var settingsForm: some View {
@@ -59,7 +63,7 @@ struct SettingsView: View {
             }
 
             Section {
-                StudioSettingsLink()
+                StudioSettingsLink(showsStudioSheet: $showsStudioSheet)
                 PlayerActionBarSettingsLink()
             }
 
@@ -98,7 +102,6 @@ struct SettingsPageView: View {
         #endif
         case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
-        case .audioStudio: AudioStudioSettingsPage()
         case .playerActionBar: PlayerActionBarSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
@@ -150,11 +153,22 @@ private struct AutoMixSettingsLink: View {
 
 private struct StudioSettingsLink: View {
     @ObservedObject private var studio = AudioStudioManager.shared
+    @Binding var showsStudioSheet: Bool
 
     var body: some View {
-        SettingsPageLink(page: .audioStudio, title: "音效均衡器与专业调节", systemImage: "slider.horizontal.3") {
-            Text(studio.fxEnabled ? "已开启" : "原声直通")
+        Button {
+            showsStudioSheet = true
+        } label: {
+            HStack {
+                Label("音效均衡器与专业调节", systemImage: "slider.horizontal.3")
+                Spacer()
+                Text(studio.fxEnabled ? "已开启" : "原声直通")
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .pageFormNavigationRow()
     }
 }
 
@@ -351,52 +365,6 @@ private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
             .settingsPageTitle("歌曲过渡")
-    }
-}
-
-private struct AudioStudioSettingsPage: View {
-    @ObservedObject private var studio = AudioStudioManager.shared
-    @State private var showsStudioSheet = false
-
-    var body: some View {
-        SettingsPageForm {
-            Section {
-                Button {
-                    showsStudioSheet = true
-                } label: {
-                    HStack {
-                        Label("打开音效均衡器与专业调节", systemImage: "slider.horizontal.3")
-                        Spacer()
-                        Text(studio.fxEnabled ? "已开启" : "原声直通")
-                            .foregroundStyle(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } header: {
-                Text("专业音效引擎")
-            } footer: {
-                Text("38 套专业音效预设、10 段均衡器、设备声学优化、空间环绕、混响、动态保护，以及升降调、变速无极补偿、BPM/调性识别、A-B 循环与练习节拍器。所有 DSP 本地实时处理，关闭音效时原声直通。")
-            }
-
-            Section("当前状态") {
-                LabeledContent("音效引擎", value: studio.fxEnabled ? "已开启" : "原声直通")
-                LabeledContent("音效预设", value: studio.allPresets.first(where: { $0.id == studio.selectedPresetID })?.name ?? "原声直通")
-                LabeledContent("专业调节", value: studio.tuning.isDefault ? "默认" : studio.tuning.pitchSummary)
-            }
-
-            Section {
-                Button("恢复原声直通") { studio.resetEffectsToFlat() }
-                Button("恢复调音默认") { studio.resetTuningToDefault() }
-            } header: {
-                Text("快速重置")
-            }
-        }
-        .sheet(isPresented: $showsStudioSheet) {
-            AudioStudioSheet(initialTab: .effects)
-                .environmentObject(PlayerService.shared)
-        }
-        .settingsPageTitle("音效均衡器与专业调节")
     }
 }
 
