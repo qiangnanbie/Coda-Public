@@ -13,6 +13,7 @@ env:
   APP_NAME: Coda
   VERSION: "0.1.7-studio.1"
   BUILD_NUMBER: "108"
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
   build-ios:
@@ -23,11 +24,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Show toolchain
+      - name: Check pinned Xcode
         run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
           xcodebuild -version
           swift --version
-          ls /Applications | grep -i xcode || true
 
       - name: Build unsigned iOS IPA
         run: |
