@@ -9,6 +9,8 @@ enum SettingsPage: Hashable {
     case shortcuts
     #endif
     case autoMix
+    case audioStudio
+    case playerActionBar
     case customSources
     case plugins
     case storage
@@ -52,6 +54,11 @@ struct SettingsView: View {
             }
 
             Section {
+                StudioSettingsLink()
+                PlayerActionBarSettingsLink()
+            }
+
+            Section {
                 SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
                 PluginsSettingsLink()
             }
@@ -85,6 +92,8 @@ struct SettingsPageView: View {
         case .shortcuts: ShortcutSettingsView()
         #endif
         case .autoMix: AutoMixSettingsPage()
+        case .audioStudio: AudioStudioSettingsPage()
+        case .playerActionBar: PlayerActionBarSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
         case .storage: StorageSettingsPage()
@@ -129,6 +138,26 @@ private struct AutoMixSettingsLink: View {
     var body: some View {
         SettingsPageLink(page: .autoMix, title: "AutoMix", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
             Text(settings.automixEnabled ? "已开启" : "已关闭")
+        }
+    }
+}
+
+private struct StudioSettingsLink: View {
+    @ObservedObject private var studio = AudioStudioManager.shared
+
+    var body: some View {
+        SettingsPageLink(page: .audioStudio, title: "音效均衡器与专业调节", systemImage: "slider.horizontal.3") {
+            Text(studio.fxEnabled ? "已开启" : "原声直通")
+        }
+    }
+}
+
+private struct PlayerActionBarSettingsLink: View {
+    @EnvironmentObject private var settings: SettingsManager
+
+    var body: some View {
+        SettingsPageLink(page: .playerActionBar, title: "播放页功能栏自定义", systemImage: "square.grid.2x2") {
+            Text("已选 \(settings.playerActionBarItems.count) 项")
         }
     }
 }
@@ -260,6 +289,52 @@ private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
             .settingsPageTitle("AutoMix")
+    }
+}
+
+private struct AudioStudioSettingsPage: View {
+    @ObservedObject private var studio = AudioStudioManager.shared
+    @State private var showsStudioSheet = false
+
+    var body: some View {
+        SettingsPageForm {
+            Section {
+                Button {
+                    showsStudioSheet = true
+                } label: {
+                    HStack {
+                        Label("打开音效均衡器与专业调节", systemImage: "slider.horizontal.3")
+                        Spacer()
+                        Text(studio.fxEnabled ? "已开启" : "原声直通")
+                            .foregroundStyle(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } header: {
+                Text("专业音效引擎")
+            } footer: {
+                Text("38 套专业音效预设、10 段均衡器、设备声学优化、空间环绕、混响、动态保护，以及升降调、变速无极补偿、BPM/调性识别、A-B 循环与练习节拍器。所有 DSP 本地实时处理，关闭音效时原声直通。")
+            }
+
+            Section("当前状态") {
+                LabeledContent("音效引擎", value: studio.fxEnabled ? "已开启" : "原声直通")
+                LabeledContent("音效预设", value: studio.allPresets.first(where: { $0.id == studio.selectedPresetID })?.name ?? "原声直通")
+                LabeledContent("专业调节", value: studio.tuning.isDefault ? "默认" : studio.tuning.pitchSummary)
+            }
+
+            Section {
+                Button("恢复原声直通") { studio.resetEffectsToFlat() }
+                Button("恢复调音默认") { studio.resetTuningToDefault() }
+            } header: {
+                Text("快速重置")
+            }
+        }
+        .sheet(isPresented: $showsStudioSheet) {
+            AudioStudioSheet(initialTab: .effects)
+                .environmentObject(PlayerService.shared)
+        }
+        .settingsPageTitle("音效均衡器与专业调节")
     }
 }
 

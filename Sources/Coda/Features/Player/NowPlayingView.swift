@@ -42,6 +42,7 @@ struct NowPlayingView: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var audioStudio = AudioStudioManager.shared
     #if os(macOS)
     @EnvironmentObject private var artworkStore: NowPlayingArtworkStore
     #endif
@@ -81,6 +82,12 @@ struct NowPlayingView: View {
     @State private var iPadPanel: IPadPanel = .lyrics
     @State private var iPadComments: SongCommentsStore?
     @State private var playlistTrack: Track?
+    private enum ActionBarSheet: Identifiable {
+        case audioStudio
+
+        var id: String { "audioStudio" }
+    }
+    @State private var activeActionSheet: ActionBarSheet?
 
     var body: some View {
         GeometryReader { geo in
@@ -109,6 +116,11 @@ struct NowPlayingView: View {
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width)
             .environment(\.playlistPanelSelected, playlistTrack != nil)
+            .sheet(item: $activeActionSheet) { _ in
+                AudioStudioSheet(initialTab: .effects)
+                    .environmentObject(player)
+                    .preferredColorScheme(.dark)
+            }
             #if os(macOS)
             .overlay(alignment: .top) {
                 DesktopPlayerHandle(close: close)
@@ -771,46 +783,28 @@ struct NowPlayingView: View {
     }
 
     private func portraitUtilityBar(allowsArtwork: Bool) -> some View {
-        HStack(spacing: 0) {
+        let items: [PlayerActionBarItem] = settings.playerActionBarItems
+        return HStack(spacing: 0) {
             CurrentPlaybackDeviceButton()
                 .layoutPriority(-1)
-            Spacer(minLength: 12)
-            HStack(spacing: Theme.Spacing.small) {
-                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
-                    if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(track: track)
+            Spacer(minLength: 6)
+            if items.count > 6 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.small) {
+                        ForEach(items) { item in
+                            customActionBarButton(item, allowsArtwork: allowsArtwork, singleColumn: true, isPortrait: true)
+                        }
                     }
-                    iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
-                    playlistTrack = nil
                 }
-                .disabled(player.currentTrack == nil)
-                iPadPanelButton("list.bullet", label: "待播清单", selected: iPadPanel == .queue && playlistTrack == nil) {
-                    iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
-                    playlistTrack = nil
-                }
-                iPadPanelButton("quote.bubble", label: "歌词",
-                                selected: iPadPanel == .lyrics && playlistTrack == nil
-                                    && (!allowsArtwork || showsSingleColumnLyrics)) {
-                    // Only the resident page layers animate. Do not propagate
-                    // a layout animation into the lyric glyphs or volume slider.
-                    var transaction = Transaction(animation: nil)
-                    transaction.disablesAnimations = true
-                    withTransaction(transaction) {
-                        portraitControlsCollapsed = false
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                HStack(spacing: Theme.Spacing.small) {
+                    ForEach(items) { item in
+                        customActionBarButton(item, allowsArtwork: allowsArtwork, singleColumn: true, isPortrait: true)
                     }
-                    if allowsArtwork {
-                        showsSingleColumnLyrics = iPadPanel == .lyrics && playlistTrack == nil
-                            ? !showsSingleColumnLyrics : true
-                    }
-                    playlistTrack = nil
-                    iPadPanel = .lyrics
                 }
-                .accessibilityValue(iPadPanel == .lyrics && playlistTrack == nil
-                    && (!allowsArtwork || showsSingleColumnLyrics) ? "已显示" : "已收起")
-                .accessibilityHint(allowsArtwork ? "切换歌词与大封面" : "显示歌词")
-                .accessibilityIdentifier("portraitLyricsToggle")
+                .fixedSize(horizontal: true, vertical: false)
             }
-            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -1034,19 +1028,79 @@ struct NowPlayingView: View {
     }
 
     private func playbackPanelButtons(singleColumn: Bool = false) -> some View {
-        HStack(spacing: Theme.Spacing.small) {
-                iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
-                    if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(track: track)
+        let items: [PlayerActionBarItem] = settings.playerActionBarItems
+        return Group {
+            if items.count > 6 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: Theme.Spacing.small) {
+                        ForEach(items) { item in
+                            customActionBarButton(item, allowsArtwork: false, singleColumn: singleColumn, isPortrait: false)
+                        }
                     }
-                    iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
-                    playlistTrack = nil
                 }
-                .disabled(player.currentTrack == nil)
-                iPadPanelButton("list.bullet", label: "播放队列", selected: iPadPanel == .queue && playlistTrack == nil) {
-                    iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
-                    playlistTrack = nil
+            } else {
+                HStack(spacing: Theme.Spacing.small) {
+                    ForEach(items) { item in
+                        customActionBarButton(item, allowsArtwork: false, singleColumn: singleColumn, isPortrait: false)
+                    }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func customActionBarButton(
+        _ item: PlayerActionBarItem,
+        allowsArtwork: Bool,
+        singleColumn: Bool,
+        isPortrait: Bool
+    ) -> some View {
+        switch item {
+        case .comments:
+            iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
+                if let track = player.currentTrack, iPadComments?.trackID != track.id {
+                    iPadComments = SongCommentsStore(track: track)
+                }
+                iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
+                playlistTrack = nil
+            }
+            .disabled(player.currentTrack == nil)
+
+        case .queue:
+            iPadPanelButton("list.bullet", label: isPortrait ? "待播清单" : "播放队列",
+                            selected: iPadPanel == .queue && playlistTrack == nil) {
+                iPadPanel = iPadPanel == .queue && playlistTrack == nil ? .lyrics : .queue
+                playlistTrack = nil
+            }
+
+        case .lyrics:
+            if isPortrait {
+                #if os(iOS)
+                iPadPanelButton("quote.bubble", label: "歌词",
+                                selected: iPadPanel == .lyrics && playlistTrack == nil
+                                    && (!allowsArtwork || showsSingleColumnLyrics)) {
+                    // Only the resident page layers animate. Do not propagate
+                    // a layout animation into the lyric glyphs or volume slider.
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        portraitControlsCollapsed = false
+                    }
+                    if allowsArtwork {
+                        showsSingleColumnLyrics = iPadPanel == .lyrics && playlistTrack == nil
+                            ? !showsSingleColumnLyrics : true
+                    }
+                    playlistTrack = nil
+                    iPadPanel = .lyrics
+                }
+                .accessibilityValue(iPadPanel == .lyrics && playlistTrack == nil
+                    && (!allowsArtwork || showsSingleColumnLyrics) ? "已显示" : "已收起")
+                .accessibilityHint(allowsArtwork ? "切换歌词与大封面" : "显示歌词")
+                .accessibilityIdentifier("portraitLyricsToggle")
+                #else
+                EmptyView()
+                #endif
+            } else {
                 iPadPanelButton("quote.bubble", label: "歌词", selected: lyricsPanelSelected(singleColumn: singleColumn)) {
                     #if os(macOS)
                     // A second tap returns the single-column player to its large artwork.
@@ -1057,6 +1111,79 @@ struct NowPlayingView: View {
                     playlistTrack = nil
                     iPadPanel = .lyrics
                 }
+            }
+
+        case .audioStudio:
+            iPadPanelButton("slider.horizontal.3", label: "专业音效 / EQ",
+                            selected: audioStudio.fxEnabled) {
+                activeActionSheet = .audioStudio
+            }
+
+        case .playbackSpeed:
+            let speedChanged = abs(audioStudio.tuning.speed - 1.0) > 0.01
+            Menu {
+                ForEach([0.75, 0.85, 1.0, 1.1, 1.25, 1.5], id: \.self) { rate in
+                    Button {
+                        audioStudio.tuning.speed = rate
+                        let label = rate == 1.0 ? "1.0x 原速" : String(format: "%.2gx", rate)
+                        ToastCenter.shared.show("播放速度已调整为 \(label)")
+                    } label: {
+                        HStack {
+                            Text(rate == 1.0 ? "1.0x 原速" : String(format: "%.2gx", rate))
+                            if abs(audioStudio.tuning.speed - rate) < 0.015 {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Image(systemName: "gauge.with.dots.needle.67percent")
+                    .font(.system(size: 20, weight: .medium))
+                    .foregroundStyle(speedChanged ? Theme.accent : .white.opacity(0.65))
+                    .frame(width: 44, height: 44)
+                    .background {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(.white.opacity(speedChanged ? 0.16 : 0))
+                            .padding(3)
+                    }
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("倍速调节")
+
+        case .abLoop:
+            let hasA = audioStudio.tuning.abLoopStart != nil
+            let looping = audioStudio.tuning.abLoopEnabled
+            iPadPanelButton(looping ? "repeat.1.circle.fill" : "repeat.1.circle",
+                            label: "A-B 片段循环",
+                            selected: hasA || looping) {
+                cycleABLoop()
+            }
+            .disabled(player.currentTrack == nil)
+
+        case .addToPlaylist:
+            iPadPanelButton("text.badge.plus", label: "收藏到歌单", selected: playlistTrack != nil) {
+                togglePlaylistPanel()
+            }
+            .disabled(player.currentTrack == nil)
+        }
+    }
+
+    private func cycleABLoop() {
+        let now = player.livePlaybackTime
+        if audioStudio.tuning.abLoopEnabled {
+            audioStudio.clearABLoop()
+            ToastCenter.shared.show("已关闭 A-B 片段循环")
+        } else if let start = audioStudio.tuning.abLoopStart {
+            if now > start + 0.5 {
+                audioStudio.setABEnd(now)
+                ToastCenter.shared.show("已开启 A-B 循环（\(Formatters.duration(start)) – \(Formatters.duration(now))）")
+            } else {
+                audioStudio.clearABLoop()
+                ToastCenter.shared.show("B 点需晚于 A 点，已重置 A-B 循环")
+            }
+        } else {
+            audioStudio.setABStart(now)
+            ToastCenter.shared.show("已设 A 点 \(Formatters.duration(now))，再次点击设置 B 点开始循环")
         }
     }
 
@@ -1590,6 +1717,7 @@ struct NowPlayingTrackMoreMenu: View {
     var onOpenDestination: ((Destination) -> Void)? = nil
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
+    @State private var studioSheetTab: AudioStudioTab?
 
     #if os(macOS)
     @EnvironmentObject private var settings: SettingsManager
@@ -1598,6 +1726,11 @@ struct NowPlayingTrackMoreMenu: View {
 
     var body: some View {
         menu
+            .sheet(item: $studioSheetTab) { tab in
+                AudioStudioSheet(initialTab: tab)
+                    .environmentObject(player)
+                    .preferredColorScheme(.dark)
+            }
     }
 
     @ViewBuilder
@@ -1689,6 +1822,8 @@ struct NowPlayingTrackMoreMenu: View {
         SleepTimerMenu(player: player)
         #endif
         Divider()
+        studioMenuItems
+        Divider()
         if track.album.id != 0 {
             let album = track.album
             Button { onOpenDestination?(.album(album.id)) } label: {
@@ -1729,6 +1864,8 @@ struct NowPlayingTrackMoreMenu: View {
         #endif
 
         Divider()
+        studioMenuItems
+        Divider()
         LyricsSourceMenu()
         if showsLyricsAdjustment {
             lyricsTimingControls
@@ -1767,6 +1904,26 @@ struct NowPlayingTrackMoreMenu: View {
         }
         .disabled(player.isFMMode)
         #endif
+    }
+
+    @ViewBuilder
+    private var studioMenuItems: some View {
+        Button {
+            #if os(macOS)
+            showsMorePopover = false
+            #endif
+            studioSheetTab = .effects
+        } label: {
+            Label("专业音效与均衡器", systemImage: "slider.vertical.3")
+        }
+        Button {
+            #if os(macOS)
+            showsMorePopover = false
+            #endif
+            studioSheetTab = .tuning
+        } label: {
+            Label("专业音乐调节（升降调 / 变速）", systemImage: "tuningfork")
+        }
     }
 
     @ViewBuilder
