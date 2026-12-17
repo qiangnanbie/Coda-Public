@@ -1790,7 +1790,7 @@ final class PlayerService: ObservableObject {
         let generation = resolveGeneration
         AudioStudioManager.shared.handleTrackChanged(
             trackKey: "\(track.provider.rawValue):\(track.id)",
-            localFileURL: localLease?.url
+            localFileURL: nil
         )
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
         NowPlayingManager.shared.updateElapsed(0, rate: 0)
