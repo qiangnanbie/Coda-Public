@@ -1,0 +1,79 @@
+name: Studio Release Build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*-studio*"
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: Coda
+  VERSION: "0.1.7-studio.1"
+  BUILD_NUMBER: "108"
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+          swift --version
+
+      - name: Build macOS app (universal, ad-hoc signed)
+        env:
+          MARKETING_VERSION: "0.1.7"
+          BUILD_NUMBER: "108"
+        run: |
+          ARCHES="arm64 x86_64" Scripts/build-app.sh release
+
+      - name: Package macOS app
+        run: |
+          mkdir -p dist
+          APP=".build/app/$APP_NAME.app"
+          ditto -c -k --keepParent "$APP" "dist/$APP_NAME-${VERSION}-macOS.zip"
+          ls -lh dist
+
+      - name: Build unsigned iOS IPA
+        run: |
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="0.1.7" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          mkdir -p "$RUNNER_TEMP/payload/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-${VERSION}.ipa" Payload)
+          ls -lh dist
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-${{ env.VERSION }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "Coda 0.1.7 Studio 均衡器与专业调节版" \
+              --notes "基于 Coda-Public 0.1.7 的专业音效均衡器与专业调节移植版：38 套音效预设、10 段 EQ、升降调/变速无极补偿、A-B 循环、节拍器、单曲调音记忆，并新增播放器底栏「专业音效 / EQ」入口。"
+          fi
