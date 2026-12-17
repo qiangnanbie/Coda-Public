@@ -31,14 +31,46 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     private var isSeeking = false
     private var seekLoadingTask: Task<Void, Never>?
     private var wantsPlayback = false
-    private var playbackRate: Float = 1
+    /// AutoMix beat-matching tempo multiplier (default 1.0); multiplied with `studioConfig.rate`
+    /// so resume / AutoMix transitions never clobber the user's speed or varispeed tuning.
+    private var deckTempoMultiplier: Float = 1.0
     private var outputVolume: Float = 1
     private var spectrumTapEnabled = true
+    private var studioChain: StudioAudioChain?
+    private var studioConfig: StudioRenderConfiguration = .bypass
     var httpDataSink: ((HTTPAudioDataChunk) -> Void)?
     var cachedChunkReader: ((Int64, Int) -> CachedAudioSlice?)?
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
+
+    private var effectiveTimePitchRate: Float {
+        min(max(studioConfig.rate * deckTempoMultiplier, 0.25), 4.0)
+    }
+
+    private var effectivePlaybackRate: Float {
+        min(max(studioConfig.rate * studioConfig.varispeedRate * deckTempoMultiplier, 0.25), 4.0)
+    }
+
+    func applyStudioConfiguration(_ config: StudioRenderConfiguration) {
+        studioConfig = config
+        studioChain?.apply(config)
+        syncEffectGraph()
+    }
+
+    private func syncEffectGraph() {
+        guard let player else { return }
+        var nodes = studioChain?.streamingNodes(for: studioConfig) ?? []
+        if let eqNode = autoMixEqualizer.activeNode {
+            nodes.append(eqNode)
+        }
+        player.applyStudioNodes(
+            nodes,
+            rate: effectiveTimePitchRate,
+            pitch: studioConfig.pitchCents,
+            varispeed: studioConfig.varispeedRate
+        )
+    }
 
     var hasCurrentItem: Bool { itemID != nil }
     var sourceURL: URL? { source }
@@ -63,12 +95,12 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         return duration
     }
     var rate: Float {
-        get { state == .playing ? playbackRate : 0 }
+        get { state == .playing ? effectivePlaybackRate : 0 }
         set {
             if newValue == 0 { pause() }
             else {
-                playbackRate = newValue
-                player?.rate = newValue
+                deckTempoMultiplier = newValue
+                player?.rate = effectiveTimePitchRate
                 play()
             }
         }
@@ -109,17 +141,28 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         let format = await AudioPlaybackFormat.load(from: source)
         // The start deadline may have passed while the format was read.
         guard itemID == id, error == nil, !Task.isCancelled else { return false }
+        let chain = StudioAudioChain(includeOutputLimiter: true)
+        chain.apply(studioConfig)
+        studioChain = chain
+        autoMixEqualizer.resetGains()
+        let initialNodes = chain.streamingNodes(for: studioConfig)
         let player = AudioPlayer(
             configuration: AudioPlayerConfiguration(
                 bufferSizeInSeconds: max(bufferDuration, 8),
                 secondsRequiredToStartPlaying: 0.3, gracePeriodAfterSeekInSeconds: 0.1),
-            outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader)
+            outputFormat: format, httpDataSink: httpDataSink, cachedChunkReader: cachedChunkReader,
+            initialNodes: initialNodes)
         self.player = player
         channelCount = format?.channelCount ?? 2
         player.volume = outputVolume
         player.setRenderGain(0, rampDuration: 0)
         player.delegate = self
-        autoMixEqualizer.attach(to: player)
+        player.applyStudioNodes(
+            initialNodes,
+            rate: effectiveTimePitchRate,
+            pitch: studioConfig.pitchCents,
+            varispeed: studioConfig.varispeedRate
+        )
         if spectrumTapEnabled, let sampleSink {
             player.frameFiltering.add(entry: "coda.spectrum") { buffer, _ in sampleSink(buffer) }
         }
@@ -171,7 +214,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     }
 
     func setAutoMixEqualizer(lowGain: Float, midGain: Float, highGain: Float) {
-        autoMixEqualizer.setGains(low: lowGain, mid: midGain, high: highGain)
+        let topologyChanged = autoMixEqualizer.setGains(low: lowGain, mid: midGain, high: highGain)
+        if topologyChanged { syncEffectGraph() }
     }
 
     func resetAutoMixEqualizer() { setAutoMixEqualizer(lowGain: 0, midGain: 0, highGain: 0) }
@@ -239,7 +283,8 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         initialSeek = nil
         isSeeking = false
         wantsPlayback = false
-        playbackRate = 1
+        deckTempoMultiplier = 1
+        studioChain = nil
         error = nil
         startingID = nil
         resetAutoMixEqualizer()
@@ -375,29 +420,45 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
 @MainActor
 final class AutoMixEqualizerProcessor {
     private var equalizer: AVAudioUnitEQ?
+    private var gains: (low: Float, mid: Float, high: Float) = (0, 0, 0)
 
-    func attach(to player: AudioPlayer) {
-        let equalizer = AVAudioUnitEQ(numberOfBands: 3)
-        for (band, frequency) in zip(equalizer.bands, [120.0, 1_500, 7_000]) {
+    var activeNode: AVAudioUnitEQ? {
+        let isActive = abs(gains.low) >= 0.05 || abs(gains.mid) >= 0.05 || abs(gains.high) >= 0.05
+        guard isActive else { return nil }
+        return ensureEqualizer()
+    }
+
+    func resetGains() {
+        gains = (0, 0, 0)
+        if let equalizer {
+            for band in equalizer.bands { band.gain = 0 }
+        }
+    }
+
+    /// Returns `true` when active topology changes (flat <-> engaged).
+    @discardableResult
+    func setGains(low: Float, mid: Float, high: Float) -> Bool {
+        let wasActive = abs(gains.low) >= 0.05 || abs(gains.mid) >= 0.05 || abs(gains.high) >= 0.05
+        gains = (low, mid, high)
+        let isActive = abs(low) >= 0.05 || abs(mid) >= 0.05 || abs(high) >= 0.05
+        if isActive {
+            let eq = ensureEqualizer()
+            for (band, gain) in zip(eq.bands, [low, mid, high]) { band.gain = gain }
+        }
+        return wasActive != isActive
+    }
+
+    private func ensureEqualizer() -> AVAudioUnitEQ {
+        if let equalizer { return equalizer }
+        let eq = AVAudioUnitEQ(numberOfBands: 3)
+        for (band, frequency) in zip(eq.bands, [120.0, 1_500, 7_000]) {
             band.filterType = .parametric
             band.frequency = Float(frequency)
             band.bandwidth = 1.4
             band.gain = 0
-            band.bypass = true
+            band.bypass = false
         }
-        equalizer.bypass = true
-        self.equalizer = equalizer
-        player.attach(nodes: [equalizer])
-    }
-
-    func setGains(low: Float, mid: Float, high: Float) {
-        guard let equalizer else { return }
-        let gains = [low, mid, high]
-        let isFlat = gains.allSatisfy { abs($0) < 0.01 }
-        equalizer.bypass = isFlat
-        for (band, gain) in zip(equalizer.bands, gains) {
-            band.gain = gain
-            band.bypass = abs(gain) < 0.01
-        }
+        self.equalizer = eq
+        return eq
     }
 }

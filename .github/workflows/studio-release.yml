@@ -1,0 +1,67 @@
+name: Studio iOS IPA Build (my-ui)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*-my-ui-studio*"
+
+permissions:
+  contents: write
+
+env:
+  APP_NAME: Coda
+  VERSION: "0.1.7-my-ui-studio.1"
+  BUILD_NUMBER: "109"
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+jobs:
+  build-ios:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check pinned Xcode
+        run: |
+          [ -d "$DEVELOPER_DIR" ] || { echo "Pinned Xcode not on this runner: $DEVELOPER_DIR" >&2; exit 1; }
+          xcodebuild -version
+          swift --version
+
+      - name: Build unsigned iOS IPA
+        run: |
+          set -o pipefail
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="0.1.7" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/$APP_NAME-iOS-${VERSION}.ipa" Payload)
+          ls -lh dist
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-iOS-${{ env.VERSION }}
+          path: dist/*.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.ipa --clobber
+          else
+            gh release create "$TAG" dist/*.ipa \
+              --title "Coda 0.1.7 my-ui + Studio 均衡器与专业调节版" \
+              --notes "基于 Coda-Public 最新 my-ui 分支（51c3f83）移植专业音效均衡器与专业调节：38 套音效预设、10 段 EQ、升降调/变速无极补偿、A-B 循环、节拍器、单曲调音记忆，并新增播放器底栏「专业音效 / EQ」入口。"
+          fi

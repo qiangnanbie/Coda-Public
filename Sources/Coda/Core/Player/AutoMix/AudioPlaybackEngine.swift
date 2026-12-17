@@ -127,6 +127,10 @@ final class AudioPlaybackEngine {
         for deck in decks { deck.setSpectrumTapEnabled(enabled) }
     }
 
+    func applyStudioConfiguration(_ config: StudioRenderConfiguration) {
+        controller.applyStudioConfiguration(config)
+    }
+
     func seek(to seconds: TimeInterval) {
         cancelAutoMix()
         activeDeck.seek(to: seconds)

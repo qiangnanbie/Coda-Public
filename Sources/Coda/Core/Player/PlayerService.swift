@@ -419,6 +419,10 @@ final class PlayerService: ObservableObject {
         volume = UserDefaults.standard.object(forKey: "player.volume") as? Float ?? 0.8
         #endif
         engine.volume = volume
+        AudioStudioManager.shared.onRenderConfigurationChanged = { [weak self] config in
+            self?.engine.applyStudioConfiguration(config)
+        }
+        AudioStudioManager.shared.broadcast()
         repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
 
@@ -562,7 +566,7 @@ final class PlayerService: ObservableObject {
         guard resumes else { return }
         engine.play()
         isPlaying = engine.state == .playing || engine.state == .loading
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0)
     }
 
 
@@ -612,7 +616,7 @@ final class PlayerService: ObservableObject {
             guard shouldResume else { return }
             engine.play()
             isPlaying = engine.state == .playing || engine.state == .loading
-            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+            NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0)
         @unknown default:
             break
         }
@@ -730,7 +734,7 @@ final class PlayerService: ObservableObject {
             isPlaying = engine.state == .playing || engine.state == .loading
             if isPlaying { scrobbleStartIfNeeded() }
         }
-        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? 1 : 0)
+        NowPlayingManager.shared.updateElapsed(progress, rate: isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0)
     }
 
     func pause() {
@@ -1422,6 +1426,10 @@ final class PlayerService: ObservableObject {
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
+        if isPlaying, let loopTarget = AudioStudioManager.shared.abLoopJumpTarget(for: seconds) {
+            seek(to: loopTarget)
+            return
+        }
         updateLyricsCursor(at: seconds)
         if let actualDuration = engine.playbackDuration(referenceDuration: currentTrack?.duration ?? duration), abs(actualDuration - duration) > 0.1 {
             duration = actualDuration
@@ -1780,6 +1788,10 @@ final class PlayerService: ObservableObject {
         AudioSpectrum.shared.reset()
         resolveGeneration += 1
         let generation = resolveGeneration
+        AudioStudioManager.shared.handleTrackChanged(
+            trackKey: "\(track.provider.rawValue):\(track.id)",
+            localFileURL: localLease?.url
+        )
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
         NowPlayingManager.shared.updateElapsed(0, rate: 0)
         persistState()
@@ -1836,6 +1848,10 @@ final class PlayerService: ObservableObject {
             consecutiveFailures = 0
         }
 
+        AudioStudioManager.shared.handleTrackChanged(
+            trackKey: "\(track.provider.rawValue):\(track.id)",
+            localFileURL: localLease?.url
+        )
         NowPlayingManager.shared.updateMetadata(for: track, duration: track.duration)
         persistState()
 

@@ -173,7 +173,7 @@ final class NowPlayingManager {
             MPMediaItemPropertyAlbumTitle: track.album.name,
             MPMediaItemPropertyPlaybackDuration: duration,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: 0.0,
-            MPNowPlayingInfoPropertyPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: Double(AudioStudioManager.shared.tuning.effectivePlaybackRate),
             // Declare the session as audio so system surfaces treat it as a
             // complete now-playing app (best-effort hardening for #36/#40).
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
@@ -190,7 +190,7 @@ final class NowPlayingManager {
         #endif
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState = .playing
-        elapsedAnchor = (0.0, 1.0, ProcessInfo.processInfo.systemUptime)
+        elapsedAnchor = (0.0, Double(AudioStudioManager.shared.tuning.effectivePlaybackRate), ProcessInfo.processInfo.systemUptime)
         refreshLikeState()
 
         artworkTask?.cancel()
@@ -282,7 +282,7 @@ final class NowPlayingManager {
         applyLockScreenLyricFields(line)
         // Keep elapsed time fresh so reassigning nowPlayingInfo never jumps the lock-screen scrubber.
         let elapsed = player.livePlaybackTime
-        let rate = player.isPlaying ? 1.0 : 0.0
+        let rate = player.isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0.0
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = rate
         elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
