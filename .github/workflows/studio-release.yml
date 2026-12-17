@@ -11,8 +11,8 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.1"
-  BUILD_NUMBER: "109"
+  VERSION: "0.1.7-my-ui-studio.2"
+  BUILD_NUMBER: "110"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:

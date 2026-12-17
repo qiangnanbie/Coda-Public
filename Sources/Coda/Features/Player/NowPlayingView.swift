@@ -1795,7 +1795,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
     var circleBackgroundDiameter: CGFloat? = nil
     var onAddToPlaylist: (() -> Void)? = nil
     var onOpenDestination: ((Destination) -> Void)? = nil
-    @State private var studioSheetTab: AudioStudioTab?
 
     #if os(macOS)
     @EnvironmentObject private var settings: SettingsManager
@@ -1819,11 +1818,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
 
     var body: some View {
         menu
-            .sheet(item: $studioSheetTab) { tab in
-                AudioStudioSheet(initialTab: tab)
-                    .environmentObject(PlayerService.shared)
-                    .preferredColorScheme(.dark)
-            }
     }
 
     @ViewBuilder
@@ -1924,8 +1918,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         SleepTimerMenu(player: player)
         #endif
         Divider()
-        studioMenuItems
-        Divider()
         #if os(iOS)
         if LocalImportedMusic.shared.isLocalImport(track.id) {
             LocalImportedTrackMenuItems(track: track)
@@ -2009,28 +2001,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         }
         SleepTimerMenu(player: player)
         #endif
-        Divider()
-        studioMenuItems
-    }
-
-    @ViewBuilder
-    private var studioMenuItems: some View {
-        Button {
-            #if os(macOS)
-            showsMorePopover = false
-            #endif
-            studioSheetTab = .effects
-        } label: {
-            Label("专业音效与均衡器", systemImage: "slider.vertical.3")
-        }
-        Button {
-            #if os(macOS)
-            showsMorePopover = false
-            #endif
-            studioSheetTab = .tuning
-        } label: {
-            Label("专业音乐调节（升降调 / 变速）", systemImage: "tuningfork")
-        }
     }
 
     @ViewBuilder

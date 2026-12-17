@@ -152,7 +152,6 @@ private struct AutoMixSettingsLink: View {
 }
 
 private struct StudioSettingsLink: View {
-    @ObservedObject private var studio = AudioStudioManager.shared
     @Binding var showsStudioSheet: Bool
 
     var body: some View {
@@ -162,8 +161,6 @@ private struct StudioSettingsLink: View {
             HStack {
                 Label("音效均衡器与专业调节", systemImage: "slider.horizontal.3")
                 Spacer()
-                Text(studio.fxEnabled ? "已开启" : "原声直通")
-                    .foregroundStyle(.secondary)
             }
             .contentShape(Rectangle())
         }
