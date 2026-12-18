@@ -10,6 +10,7 @@ enum SettingsPage: Hashable {
     #endif
     case audioAndCache
     case autoMix
+    case mergedRoaming
     case playerActionBar
     case customSources
     case plugins
@@ -64,6 +65,7 @@ struct SettingsView: View {
 
             Section {
                 StudioSettingsLink(showsStudioSheet: $showsStudioSheet)
+                MergedRoamingSettingsLink()
                 PlayerActionBarSettingsLink()
             }
 
@@ -102,6 +104,7 @@ struct SettingsPageView: View {
         #endif
         case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
+        case .mergedRoaming: MergedRoamingSettingsPage()
         case .playerActionBar: PlayerActionBarSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
@@ -176,6 +179,27 @@ private struct PlayerActionBarSettingsLink: View {
         SettingsPageLink(page: .playerActionBar, title: "播放页功能栏自定义", systemImage: "square.grid.2x2") {
             Text("已选 \(settings.playerActionBarItems.count) 项")
         }
+    }
+}
+
+private struct MergedRoamingSettingsLink: View {
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var store = MergedCollectionStore.shared
+    @ObservedObject private var roaming = AggregateRoamingService.shared
+
+    var body: some View {
+        SettingsPageLink(page: .mergedRoaming, title: "融合与聚合漫游", systemImage: "music.note.list") {
+            Text(summary)
+        }
+    }
+
+    private var summary: String {
+        if store.isSyncing { return "正在同步…" }
+        if settings.mergedCollectionEnabled && !store.tracks.isEmpty {
+            return "融合 \(store.tracks.count) 首"
+        }
+        if roaming.isActiveSession { return "漫游中" }
+        return "已配置"
     }
 }
 
@@ -362,6 +386,58 @@ private struct AutoMixSettingsPage: View {
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
             .settingsPageTitle("歌曲过渡")
+    }
+}
+
+private struct MergedRoamingSettingsPage: View {
+    @EnvironmentObject private var settings: SettingsManager
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var roaming = AggregateRoamingService.shared
+    @State private var showRoamingConfig = false
+
+    var body: some View {
+        SettingsPageForm {
+            Section {
+                Toggle(isOn: $settings.aggregateRoamingEnabled) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("启用跨平台聚合漫游电台")
+                        Text("把已启用平台的私人 FM、日推与猜你喜欢自动去重混合，在首页一键开启跨平台无限随机漫游")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(Theme.accent)
+
+                if settings.aggregateRoamingEnabled {
+                    Button {
+                        showRoamingConfig = true
+                    } label: {
+                        HStack {
+                            Label("配置漫游平台与模式", systemImage: "dot.radiowaves.left.and.right")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text(roaming.activeSourcesSummary)
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("跨平台聚合漫游")
+            }
+
+            MergedCollectionSettingsSections()
+        }
+        .sheet(isPresented: $showRoamingConfig) {
+            AggregateRoamingConfigSheet().environmentObject(player)
+        }
+        .settingsPageTitle("融合与聚合漫游")
     }
 }
 

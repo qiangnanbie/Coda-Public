@@ -756,6 +756,7 @@ struct AggregateLibrarySections: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var mode = AggregateMode.shared
     @ObservedObject private var recentCollections = RecentCollectionHistory.shared
+    @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.openDestination) private var openDestination
     var sectionSpacing: CGFloat = Theme.Spacing.control
     /// The enclosing List already insets its section contents.
@@ -793,6 +794,10 @@ struct AggregateLibrarySections: View {
     }
 
     var body: some View {
+        if settings.mergedCollectionEnabled && !mode.providers.isEmpty {
+            MergedCollectionLibraryBanner()
+                .padding(.horizontal, inset)
+        }
         if !recentCollections.items.isEmpty {
             recentCollectionsSection
                 .task(id: recentCollections.items.map(\.id)) {

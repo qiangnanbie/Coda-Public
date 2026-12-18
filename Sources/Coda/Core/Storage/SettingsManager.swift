@@ -264,6 +264,13 @@ final class SettingsManager: ObservableObject {
         static let audioCacheSizeMB = "settings.audioCacheSizeMB"
         static let audioCacheAutomatic = "settings.audioCacheAutomatic"
         static let playerActionBarItems = "settings.playerActionBarItems"
+        static let mergedCollectionEnabled = "settings.mergedCollectionEnabled"
+        static let mergedCollectionIncludeAllLiked = "settings.mergedCollectionIncludeAllLiked"
+        static let mergedCollectionDedupSameSong = "settings.mergedCollectionDedupSameSong"
+        static let mergedCollectionSortMode = "settings.mergedCollectionSortMode"
+        static let aggregateRoamingEnabled = "settings.aggregateRoamingEnabled"
+        static let aggregateRoamingProviders = "settings.aggregateRoamingProviders"
+        static let aggregateRoamingModes = "settings.aggregateRoamingModes"
     }
 
     /// The tier the current network asks for. Set by the network's slider;
@@ -560,6 +567,55 @@ final class SettingsManager: ObservableObject {
         playerActionBarItems = PlayerActionBarItem.defaultItems
     }
 
+    // MARK: - 全平台收藏歌单（同步跟随）
+
+    @Published var mergedCollectionEnabled: Bool {
+        didSet {
+            RunLog.setting("全平台收藏歌单", oldValue, mergedCollectionEnabled)
+            UserDefaults.standard.set(mergedCollectionEnabled, forKey: Keys.mergedCollectionEnabled)
+        }
+    }
+
+    @Published var mergedCollectionIncludeAllLiked: Bool {
+        didSet {
+            RunLog.setting("全平台歌单默认融合全部喜欢", oldValue, mergedCollectionIncludeAllLiked)
+            UserDefaults.standard.set(mergedCollectionIncludeAllLiked, forKey: Keys.mergedCollectionIncludeAllLiked)
+        }
+    }
+
+    @Published var mergedCollectionDedupSameSong: Bool {
+        didSet {
+            UserDefaults.standard.set(mergedCollectionDedupSameSong, forKey: Keys.mergedCollectionDedupSameSong)
+        }
+    }
+
+    @Published var mergedCollectionSortModeRaw: String {
+        didSet {
+            UserDefaults.standard.set(mergedCollectionSortModeRaw, forKey: Keys.mergedCollectionSortMode)
+        }
+    }
+
+    // MARK: - 跨平台聚合漫游
+
+    @Published var aggregateRoamingEnabled: Bool {
+        didSet {
+            RunLog.setting("跨平台聚合漫游", oldValue, aggregateRoamingEnabled)
+            UserDefaults.standard.set(aggregateRoamingEnabled, forKey: Keys.aggregateRoamingEnabled)
+        }
+    }
+
+    @Published var aggregateRoamingProviders: [String] {
+        didSet {
+            UserDefaults.standard.set(aggregateRoamingProviders, forKey: Keys.aggregateRoamingProviders)
+        }
+    }
+
+    @Published var aggregateRoamingModes: [String: String] {
+        didSet {
+            UserDefaults.standard.set(aggregateRoamingModes, forKey: Keys.aggregateRoamingModes)
+        }
+    }
+
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
     /// Retained for compatibility with existing views and older sync records.
@@ -652,6 +708,13 @@ final class SettingsManager: ObservableObject {
         } else {
             playerActionBarItems = PlayerActionBarItem.defaultItems
         }
+        aggregateRoamingEnabled = defaults.object(forKey: Keys.aggregateRoamingEnabled) as? Bool ?? true
+        aggregateRoamingProviders = defaults.stringArray(forKey: Keys.aggregateRoamingProviders) ?? []
+        aggregateRoamingModes = (defaults.dictionary(forKey: Keys.aggregateRoamingModes) as? [String: String]) ?? [:]
+        mergedCollectionEnabled = defaults.object(forKey: Keys.mergedCollectionEnabled) as? Bool ?? true
+        mergedCollectionIncludeAllLiked = defaults.object(forKey: Keys.mergedCollectionIncludeAllLiked) as? Bool ?? true
+        mergedCollectionDedupSameSong = defaults.object(forKey: Keys.mergedCollectionDedupSameSong) as? Bool ?? true
+        mergedCollectionSortModeRaw = defaults.string(forKey: Keys.mergedCollectionSortMode) ?? "interleaved"
     }
 }
 

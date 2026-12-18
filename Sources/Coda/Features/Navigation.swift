@@ -174,6 +174,7 @@ enum Destination: Hashable {
     case aggregate(AggregatePage)
     case platformPlaylists(MusicProvider)
     case recentCollections
+    case mergedCollection
 }
 
 extension Destination {
@@ -309,6 +310,8 @@ struct DestinationsModifier: ViewModifier {
             PlatformPlaylistsView(provider: provider)
         case .recentCollections:
             RecentCollectionsView()
+        case .mergedCollection:
+            MergedCollectionDetailView()
         }
     }
 }

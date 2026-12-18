@@ -369,6 +369,13 @@ final class AccountStore: ObservableObject {
         guard session == sessionRevision, scope == offlineScope else { return }
         saveSnapshot()
         libraryRevision += 1
+        let activeTrack = PlayerService.shared.currentTrack?.id == trackID ? PlayerService.shared.currentTrack : nil
+        MergedCollectionStore.shared.notifyTrackLikeMutation(
+            track: activeTrack,
+            trackID: trackID,
+            provider: provider,
+            liked: likedTrackIDs.contains(trackID)
+        )
         NowPlayingManager.shared.refreshLikeState()
     }
 

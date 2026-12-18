@@ -11,8 +11,8 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.2"
-  BUILD_NUMBER: "110"
+  VERSION: "0.1.7-my-ui-studio.3"
+  BUILD_NUMBER: "111"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
@@ -62,6 +62,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + Studio 均衡器与专业调节版" \
-              --notes "基于 Coda-Public 最新 my-ui 分支（51c3f83）移植专业音效均衡器与专业调节：38 套音效预设、10 段 EQ、升降调/变速无极补偿、A-B 循环、节拍器、单曲调音记忆，并新增播放器底栏「专业音效 / EQ」入口。"
+              --title "Coda 0.1.7 my-ui + 音效 Studio / 融合与聚合漫游" \
+              --notes "基于 Coda-Public 最新 my-ui 分支移植：音效均衡器与专业调节，以及融合与聚合漫游（全平台收藏歌单融合 + 跨平台聚合漫游电台，不含本地音乐/本地歌单/高潮速听连播）。"
           fi
