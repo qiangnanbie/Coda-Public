@@ -11,8 +11,8 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.4"
-  BUILD_NUMBER: "112"
+  VERSION: "0.1.7-my-ui-studio.5"
+  BUILD_NUMBER: "113"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
@@ -62,6 +62,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + 专业音效 / 自定义源管理 / 智能切换" \
-              --notes "基于 Coda-Public 最新 my-ui 分支：专业音效均衡器与专业调节、融合与聚合漫游、自定义源管理（并发测速按延迟排序与持久化、最快音源标记、GitHub 音源仓库订阅、优先使用歌曲所属原平台音源）、与其他应用智能切换播放，以及播放页专业音效按钮与浅色/暗色面板跟随修复。"
+              --title "Coda 0.1.7 my-ui + 上游 UI 同步（不含 K 歌）/ 专业音效 / 自定义源管理" \
+              --notes "基于 Coda-Public my-ui：同步上游 zhay1/Coda-Public 的 iOS 音乐库/探索/搜索与 UI 更新、动态封面省流模式、歌词控制性能优化、本地下载自动扫描、后台恢复与本地封面持久化修复（已排除 K 歌模式）；保留专业音效均衡器与专业调节、融合与聚合漫游、自定义源管理（并发测速按延迟排序、仓库订阅、原平台优先）、与其他应用智能切换播放及播放页浅色/暗色跟随修复。"
           fi
