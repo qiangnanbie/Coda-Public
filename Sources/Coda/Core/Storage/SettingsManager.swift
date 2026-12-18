@@ -230,6 +230,7 @@ final class SettingsManager: ObservableObject {
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
+        static let autoScanLocalMusic = "settings.autoScanLocalMusic"
         static let appearance = "settings.appearance"
         static let showTranslation = "settings.showLyricsTranslation"
         static let showRomaji = "settings.showLyricsRomaji"  // migrated to `annotation`
@@ -250,6 +251,7 @@ final class SettingsManager: ObservableObject {
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
+        static let motionCoverDataSaver = "settings.motionCoverDataSaver"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let mixWithOtherAppsMigratedV2 = "settings.mixWithOtherAppsMigratedV2"
@@ -399,6 +401,11 @@ final class SettingsManager: ObservableObject {
         downloadQuality.fixedQuality ?? preferredPlaybackQuality
     }
 
+    /// Automatically scan the iOS Files `Coda` folder for newly added local audio when entering Downloads.
+    @Published var autoScanLocalMusic: Bool {
+        didSet { RunLog.setting("自动扫描本地音乐", oldValue, autoScanLocalMusic); UserDefaults.standard.set(autoScanLocalMusic, forKey: Keys.autoScanLocalMusic) }
+    }
+
     static let audioCacheSizeRangeMB = 100...10_000
     static let audioCacheSizeStepMB = 100
 
@@ -544,6 +551,15 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("动态封面", oldValue, motionCoverEnabled); UserDefaults.standard.set(motionCoverEnabled, forKey: Keys.motionCover) }
     }
 
+    /// Skip downloading new motion covers on cellular / personal hotspot connections;
+    /// already-cached motion covers still play normally.
+    @Published var motionCoverDataSaverEnabled: Bool {
+        didSet {
+            RunLog.setting("动态封面省流模式", oldValue, motionCoverDataSaverEnabled)
+            UserDefaults.standard.set(motionCoverDataSaverEnabled, forKey: Keys.motionCoverDataSaver)
+        }
+    }
+
     /// Shake the device to flip between portrait and landscape, even with
     /// the system orientation lock on.
     @Published var shakeToRotate: Bool {
@@ -666,6 +682,7 @@ final class SettingsManager: ObservableObject {
         preferOriginPlatformSource = defaults.object(forKey: Keys.preferOriginPlatformSource) as? Bool ?? false
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
+        autoScanLocalMusic = defaults.bool(forKey: Keys.autoScanLocalMusic)
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
         let storedWifiPrefetch = defaults.object(forKey: Keys.wifiPrefetchCount) as? Int ?? 3
         wifiPrefetchCount = Self.prefetchCountChoices.contains(storedWifiPrefetch) ? storedWifiPrefetch : 3
@@ -710,6 +727,7 @@ final class SettingsManager: ObservableObject {
         }
         showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
+        motionCoverDataSaverEnabled = defaults.bool(forKey: Keys.motionCoverDataSaver)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false

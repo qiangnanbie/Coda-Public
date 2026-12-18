@@ -215,6 +215,9 @@ open class AudioPlayer {
 
     private let serializationQueue: DispatchQueue
     public let sourceQueue: DispatchQueue
+    #if os(macOS)
+    private var configurationChangeObserver: NSObjectProtocol?
+    #endif
 
     private let entryProvider: AudioEntryProviding
 
@@ -262,9 +265,27 @@ open class AudioPlayer {
         configPlayerContext()
         configPlayerNode()
         setupEngine()
+        #if os(macOS)
+        configurationChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.serializationQueue.async {
+                guard self.playerContext.internalState == .playing, !self.isEngineRunning else { return }
+                try? self.startEngineIfNeeded()
+            }
+        }
+        #endif
     }
 
     deinit {
+        #if os(macOS)
+        if let observer = configurationChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        #endif
         // A quick track change can release this player right after a pass on
         // `sourceQueue` restarted its output. Stop every render path before
         // freeing the buffers the render callback reads.

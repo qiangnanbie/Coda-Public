@@ -74,8 +74,18 @@ struct MainWindow: View {
 #endif
     @State private var destinationRouter = DestinationRouter()
     @State private var loginRouter = ActionRouter()
-    @State private var popRouters: [IOSTab: ActionRouter] = [.home: ActionRouter(), .search: ActionRouter(), .library: ActionRouter()]
-    @State private var tabVisibility: [IOSTab: TabVisibility] = [.home: TabVisibility(), .search: TabVisibility(), .library: TabVisibility()]
+    @State private var popRouters: [IOSTab: ActionRouter] = [
+        .home: ActionRouter(),
+        .explore: ActionRouter(),
+        .search: ActionRouter(),
+        .library: ActionRouter()
+    ]
+    @State private var tabVisibility: [IOSTab: TabVisibility] = [
+        .home: TabVisibility(),
+        .explore: TabVisibility(),
+        .search: TabVisibility(),
+        .library: TabVisibility()
+    ]
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if os(iOS)
@@ -91,6 +101,7 @@ struct MainWindow: View {
     @StateObject private var scrollPositions = SceneScrollPositionStore()
     @State private var viewportSize = SceneViewportSize()
     @State private var legacyPageBackground: Color?
+    @State private var legacyPageColorScheme: ColorScheme?
     #endif
     // Observe only the chrome flags on both macOS and iOS. Every other PlayerService
     // change (queue, buffering, lyrics, quality) would otherwise re-render the window
@@ -208,8 +219,6 @@ struct MainWindow: View {
                 explorePath = []
                 searchPath = []
                 libraryPath = []
-                selectedTab = .home
-                pagerTab = .home
             }
             .onChange(of: windowSettings.showDesktopLyrics) { _ in
                 DesktopLyricsController.shared.sync(with: windowSettings.showDesktopLyrics)
@@ -406,7 +415,8 @@ struct MainWindow: View {
                 sideInset: 20,
                 bottomHeight: bottomHeight,
                 bottomOffset: bottomOffset,
-                onPageBackgroundChange: { legacyPageBackground = $0 }
+                onPageBackgroundChange: { legacyPageBackground = $0 },
+                onPageColorSchemeChange: { legacyPageColorScheme = $0 }
             ) {
                 browsingStage(size: size, topTitleInset: topInset, bottomCoverFlowInset: wideBottomChromeHeight + legacySystemInsets.bottom)
                     .padding(.bottom, compactWindowLayout ? legacyKeyboardOverlap : 0)
@@ -424,6 +434,7 @@ struct MainWindow: View {
             } bottom: {
                 if compactWindowLayout {
                     compactBottomChrome
+                        .environment(\.colorScheme, legacyPageColorScheme ?? colorScheme)
                 } else {
                     wideBottomBar(bottomInset: LandscapeChromeBar.bottomInset)
                 }
@@ -502,12 +513,13 @@ struct MainWindow: View {
         )
     }
 
-    /// Kept structurally stable across wide ↔ compact width transitions so all three
+    /// Kept structurally stable across wide ↔ compact width transitions so all four
     /// navigation stacks preserve their scroll positions and pushed pages during resize.
     private func browsingStage(size: CGSize, topTitleInset: CGFloat, bottomCoverFlowInset: CGFloat) -> some View {
         ZStack {
             ZStack {
                 tabPage(.home, width: size.width) { HomeView() }
+                tabPage(.explore, width: size.width) { ExploreView().id(accountSession.sessionRevision) }
                 tabPage(.search, width: size.width) {
                     SearchView(query: "", focusRequested: $searchFocusRequested).id(accountSession.sessionRevision)
                 }
@@ -528,6 +540,8 @@ struct MainWindow: View {
             Group {
                 if showsCoverFlow, let page = wideCoverFlowPage {
                     let path = binding(for: selectedTab)
+                    let trailingButtonCount = (canToggleCoverFlow ? 1 : 0) + (!isShowingSettings ? 1 : 0)
+                    let topTrailingOffset = 20 + CGFloat(trailingButtonCount) * (FloatingGlassCircleButton.defaultDiameter + 8)
                     CoverFlowOverlay(
                         page: page,
                         previous: path.wrappedValue.isEmpty ? nil
@@ -547,6 +561,7 @@ struct MainWindow: View {
                         animatesEntrySlide: coverFlowAnimatesSlide,
                         topInset: topTitleInset,
                         titleHorizontalInset: 180,
+                        topTrailingControlInset: topTrailingOffset,
                         bottomInset: bottomCoverFlowInset
                     )
                     #if os(iOS)
@@ -600,6 +615,7 @@ struct MainWindow: View {
             .opacity(isHidden ? 0 : 1)
             .animation(nil, value: isHidden)
             .allowsHitTesting(selectedTab == tab)
+            .transformPreference(AppPageColorSchemeKey.self) { if !isShown { $0 = nil } }
             .zIndex(isShown ? 1 : 0)
     }
 

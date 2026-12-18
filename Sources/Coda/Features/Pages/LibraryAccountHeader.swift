@@ -27,10 +27,13 @@ extension LibraryAccountEntry {
         entries.first(where: { $0.provider == activeProvider })?.avatarURL ?? entries.first?.avatarURL
     }
 
-    /// Switches the global primary platform to `provider` if different from the current one.
+    /// Switches the global primary platform to `provider` and pins it to the top
+    /// of the platform order (matching Settings' account order).
     @MainActor static func switchPrimaryProvider(_ provider: MusicProvider) {
+        let mode = AggregateMode.shared
+        mode.pinToTop(provider)
         let account = AccountStore.shared
-        guard provider != account.provider, let item = AggregateMode.shared.account(of: provider) else { return }
+        guard provider != account.provider, let item = mode.account(of: provider) else { return }
         Task {
             do { try await MusicAccountManager.shared.makeBase(item) }
             catch { ToastCenter.shared.show(error.localizedDescription) }
@@ -244,12 +247,20 @@ struct LibraryAccountHeader: View {
         let hasOverflow = !menuExtras.isEmpty
         let directItems = hasOverflow ? Array(items.prefix(5)) : items
         let overflowItems = hasOverflow ? (Array(items.dropFirst(5)) + menuExtras) : []
-        let buttonSide: CGFloat = width > 0 ? min(54, max(46, floor((width - 5 * 10) / 6))) : 50
-        return HStack(spacing: 0) {
+        let buttonSide: CGFloat = width > 0 ? min(50, max(44, floor((width - 5 * 8) / 6))) : 48
+        return HStack(alignment: .top, spacing: 0) {
             ForEach(Array(directItems.enumerated()), id: \.element.id) { index, item in
-                if index > 0 { Spacer(minLength: 6) }
+                if index > 0 { Spacer(minLength: 4) }
                 Button(action: item.action) {
-                    LibraryShortcutCircle(icon: item.icon, side: buttonSide)
+                    VStack(spacing: 6) {
+                        LibraryShortcutCircle(icon: item.icon, side: buttonSide)
+                        Text(item.title)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .frame(minWidth: buttonSide)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.pressable)
                 .disabled(item.isDisabled)
@@ -258,8 +269,8 @@ struct LibraryAccountHeader: View {
                 .accessibilityIdentifier(shortcutIdentifier(for: item.icon))
             }
             if !overflowItems.isEmpty {
-                Spacer(minLength: 6)
-                moreMenu(items: overflowItems, side: buttonSide)
+                Spacer(minLength: 4)
+                moreMenu(items: overflowItems, side: buttonSide, title: String(localized: "更多"))
             }
         }
         .foregroundStyle(.primary)
@@ -401,8 +412,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: Self.labeledRowSpacing) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let secondary = Array(items.dropFirst(3))
+            let primary = Array(items.prefix(4))
+            let secondary = Array(items.dropFirst(4))
             ForEach(primary) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
             if includingExtras {
                 ForEach(secondary) { LibraryShortcutCapsuleLabel(title: $0.title, icon: $0.icon) }
@@ -434,8 +445,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: Self.labeledRowSpacing) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let secondary = Array(items.dropFirst(3))
+            let primary = Array(items.prefix(4))
+            let secondary = Array(items.dropFirst(4))
             ForEach(primary) { item in
                 Button(action: item.action) { LibraryShortcutCapsule(title: item.title, icon: item.icon) }
                     .buttonStyle(.pressable)
@@ -486,8 +497,8 @@ struct LibraryAccountHeader: View {
         HStack(spacing: 0) {
             #if os(iOS)
             let items = iosSixShortcuts
-            let primary = Array(items.prefix(3))
-            let overflow = Array(items.dropFirst(3)) + menuExtras
+            let primary = Array(items.prefix(4))
+            let overflow = Array(items.dropFirst(4)) + menuExtras
             ForEach(Array(primary.enumerated()), id: \.element.id) { index, item in
                 if index > 0 { Spacer(minLength: 8) }
                 Button(action: item.action) { LibraryShortcutCircle(icon: item.icon) }
@@ -530,14 +541,26 @@ struct LibraryAccountHeader: View {
     }
     #endif
 
-    private func moreMenu(items: [LibraryShortcut], side: CGFloat) -> some View {
+    private func moreMenu(items: [LibraryShortcut], side: CGFloat, title: String? = nil) -> some View {
         Menu {
             ForEach(items) { extra in
                 Button(action: extra.action) { Label(extra.title, systemImage: extra.icon) }
                     .disabled(extra.isDisabled)
             }
         } label: {
-            LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+            if let title {
+                VStack(spacing: 6) {
+                    LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+                    Text(title)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .frame(minWidth: side)
+                .contentShape(Rectangle())
+            } else {
+                LibraryShortcutCircle(icon: "ellipsis", interactive: true, side: side)
+            }
         }
         #if os(macOS)
         .menuStyle(.button)
@@ -650,11 +673,14 @@ private struct CenteredCircularAvatarPicker: View {
                 let x = CGFloat(offset) * (spread ? spreadStep : Self.collapsedStep) - centerShift + effectivePan
                 let y: CGFloat = spread ? -10 : 0
                 let scale: CGFloat = spread
-                    ? (isActive ? Self.expandedScale * 1.05 : Self.expandedScale * 0.96)
+                    ? (isActive ? Self.expandedScale * 1.08 : Self.expandedScale * 0.90)
                     : (isActive ? 1.0 : max(0.72, 1.0 - CGFloat(depth) * 0.14))
-                let opacity: Double = spread
+                let dimAmount: Double = spread || isActive
+                    ? 0
+                    : min(0.45, Double(depth) * 0.20)
+                let saturationAmount: Double = spread || isActive
                     ? 1.0
-                    : (isActive ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.22))
+                    : max(0.55, 1.0 - Double(depth) * 0.20)
 
                 Button {
                     guard n > 1 else { return }
@@ -668,6 +694,12 @@ private struct CenteredCircularAvatarPicker: View {
                     }
                 } label: {
                     avatarCircle(for: entry, side: Self.avatarSize)
+                        .saturation(saturationAmount)
+                        .overlay {
+                            if dimAmount > 0 {
+                                Circle().fill(.background).opacity(dimAmount)
+                            }
+                        }
                         .overlay {
                             Circle()
                                 .strokeBorder(
@@ -699,7 +731,6 @@ private struct CenteredCircularAvatarPicker: View {
                 }
                 .buttonStyle(.plain)
                 .offset(x: x, y: y)
-                .opacity(opacity)
                 .zIndex(Double(n - depth) + (isActive ? 1 : 0))
                 .accessibilityLabel(spread ? entry.provider.name : (n > 1 ? String(localized: "切换当前平台") : entry.nickname))
                 .accessibilityAddTraits(spread && isActive ? .isSelected : [])
@@ -737,6 +768,7 @@ private struct CenteredCircularAvatarPicker: View {
             placeholderAvatar(side: side)
         }
         .frame(width: side, height: side)
+        .background(.background)
         .clipShape(Circle())
     }
 
@@ -841,8 +873,21 @@ private struct LibraryAvatarStack: View {
             ForEach(Array(entries.prefix(behind + 1).enumerated()), id: \.element.id) { depth, entry in
                 #if os(iOS)
                 let isActive = activeProvider == nil ? depth == 0 : entry.provider == activeProvider
+                let dimAmount: Double = isActive
+                    ? 0
+                    : (fansOut ? 0.22 : min(0.45, Double(depth) * 0.20))
+                let saturationAmount: Double = isActive
+                    ? 1.0
+                    : (fansOut ? 0.78 : max(0.55, 1.0 - Double(depth) * 0.20))
                 let avatarView = avatar(entry)
                     .frame(width: side, height: side)
+                    .background(.background)
+                    .saturation(saturationAmount)
+                    .overlay {
+                        if dimAmount > 0 {
+                            Circle().fill(.background).opacity(dimAmount)
+                        }
+                    }
                     .clipShape(Circle())
                     .overlay(
                         Circle().strokeBorder(
@@ -851,7 +896,6 @@ private struct LibraryAvatarStack: View {
                         )
                     )
                     .scaleEffect(fansOut ? (isActive ? 1.0 : 0.92) : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
-                    .opacity(fansOut ? (isActive ? 1 : 0.8) : (depth == 0 ? 1 : 0.75 - Double(depth) * 0.15))
 
                 if fansOut, entries.count > 1, let onSelectProvider {
                     Button {
@@ -871,13 +915,21 @@ private struct LibraryAvatarStack: View {
                         .zIndex(isActive ? Double(entries.count + 2) : Double(entries.count - depth))
                 }
                 #else
+                let dimAmount: Double = fansOut || depth == 0 ? 0 : min(0.45, Double(depth) * 0.20)
+                let saturationAmount: Double = fansOut || depth == 0 ? 1.0 : max(0.55, 1.0 - Double(depth) * 0.20)
                 avatar(entry)
                     .frame(width: side, height: side)
+                    .background(.background)
+                    .saturation(saturationAmount)
+                    .overlay {
+                        if dimAmount > 0 {
+                            Circle().fill(.background).opacity(dimAmount)
+                        }
+                    }
                     .clipShape(Circle())
                     .overlay(Circle().strokeBorder(.background, lineWidth: depth == 0 ? 0 : 2))
                     .scaleEffect(fansOut ? 1 : 1 - CGFloat(depth) * 0.12, anchor: .trailing)
                     .offset(x: CGFloat(depth) * step)
-                    .opacity(fansOut || depth == 0 ? 1 : 0.75 - Double(depth) * 0.15)
                     .zIndex(Double(entries.count - depth))
                 #endif
             }

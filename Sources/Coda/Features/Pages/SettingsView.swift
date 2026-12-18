@@ -12,6 +12,7 @@ enum SettingsPage: Hashable {
     case autoMix
     case mergedRoaming
     case playerActionBar
+    case labs
     case customSources
     case plugins
     case storage
@@ -61,6 +62,7 @@ struct SettingsView: View {
                     Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
                 }
                 AutoMixSettingsLink()
+                SettingsPageLink(page: .labs, title: "实验性功能", systemImage: "flask")
             }
 
             Section {
@@ -106,6 +108,7 @@ struct SettingsPageView: View {
         case .autoMix: AutoMixSettingsPage()
         case .mergedRoaming: MergedRoamingSettingsPage()
         case .playerActionBar: PlayerActionBarSettingsPage()
+        case .labs: LabsSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
         case .storage: StorageSettingsPage()
@@ -287,15 +290,6 @@ private struct GeneralSettingsPage: View {
                 toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛：播放其他应用声音后自动让出，对方结束后自动恢复播控与播放", isOn: $settings.mixWithOtherApps)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
-                }
-            }
-            if UIDevice.current.userInterfaceIdiom == .phone {
-                Section {
-                    toggle("动态封面", detail: "用歌名、歌手与专辑名在 Apple Music 网页匹配动态封面，在播放页大封面中全屏显示", isOn: $settings.motionCoverEnabled)
-                } header: {
-                    Text("实验性功能")
-                } footer: {
-                    Text("每张专辑的视频约 10 MB，仅下载一次，低数据模式下不下载。匹配不到时显示静态封面。")
                 }
             }
         }

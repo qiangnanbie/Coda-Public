@@ -819,3 +819,8 @@
 "已开启" = "On";
 "已关闭" = "Off";
 "需要处理" = "Needs Attention";
+
+"省流模式" = "Data Saver";
+"移动网络下不下载新的动态封面，已缓存的仍可正常播放" = "Skip downloading new motion covers on cellular networks. Cached covers still play.";
+"视觉体验" = "Visual";
+"音频被其他软件或系统打断，已暂停播放" = "Playback paused due to another app or system audio interruption.";

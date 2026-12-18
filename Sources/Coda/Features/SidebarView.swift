@@ -213,11 +213,19 @@ struct SidebarView: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformCount)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showAccountSwitcher, arrowEdge: .bottom) { accountSwitcher }
+        .popover(isPresented: $showAccountSwitcher, arrowEdge: Self.popoverArrowEdge) { accountSwitcher }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }
         }
+    }
+
+    private static var popoverArrowEdge: Edge {
+        #if os(iOS)
+        return .top
+        #else
+        return .bottom
+        #endif
     }
 
     private var accountSwitcher: some View {
@@ -515,13 +523,13 @@ struct AccountDetailsView: View {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
                 #if os(iOS)
                 let backdropURL = rankingOnly
-                    ? account.profile?.avatarUrl
+                    ? nil
                     : LibraryAccountEntry.activeAvatarURL(in: libraryEntries, activeProvider: account.provider)
                 #else
-                let backdropURL = rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL
+                let backdropURL = rankingOnly ? nil : libraryEntries.first?.avatarURL
                 #endif
                 ProfileDetailPage(artworkBackdropURL: backdropURL,
-                                  usesArtworkBackdrop: true) {
+                                  usesArtworkBackdrop: !rankingOnly) {
                     if !rankingOnly {
                         libraryHeader
                             .padding(.horizontal, layout.contentInset)
@@ -832,27 +840,62 @@ struct AccountSwitcherPopover: View {
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @ObservedObject private var aggregateMode = AggregateMode.shared
 
+    private var popoverWidth: CGFloat {
+        #if os(iOS)
+        return 340
+        #else
+        return 310
+        #endif
+    }
+
+    /// Outer padding + inner card radius are paired to stay spacious and visually balanced.
+    private var popoverPadding: CGFloat {
+        #if os(iOS)
+        return 14
+        #else
+        return 12
+        #endif
+    }
+
+    private var cardCornerRadius: CGFloat {
+        #if os(iOS)
+        if #available(iOS 26.0, *) { return 22 }
+        return 18
+        #else
+        return 14
+        #endif
+    }
+
+    private var cardSpacing: CGFloat { 10 }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 10) {
-                // In the order set in account management; platforms without an
-                // account are browsed as a guest, and signing in lives in settings.
-                ForEach(AccountCardEntry.all) { entry in
-                    switch entry {
-                    case .account(let item):
-                        switcherRow(AccountCardIdentity(item), isOn: aggregateMode.isUsing(item)) { toggle(item) }
-                    case .guest(let provider):
-                        switcherRow(.guest(provider), isOn: aggregateMode.isUsingGuest(provider)) {
-                            aggregateMode.toggleGuest(provider)
-                        }
+        let cards = VStack(spacing: cardSpacing) {
+            // In the order set in account management; platforms without an
+            // account are browsed as a guest, and signing in lives in settings.
+            ForEach(AccountCardEntry.all) { entry in
+                switch entry {
+                case .account(let item):
+                    switcherRow(AccountCardIdentity(item), isOn: aggregateMode.isUsing(item)) { toggle(item) }
+                case .guest(let provider):
+                    switcherRow(.guest(provider), isOn: aggregateMode.isUsingGuest(provider)) {
+                        aggregateMode.toggleGuest(provider)
                     }
                 }
             }
-            .padding(12)
         }
-        .frame(width: 300)
-        .frame(maxHeight: 460)
-        .fixedSize(horizontal: false, vertical: true)
+        .padding(popoverPadding)
+
+        // Use a direct VStack when the accounts fit within the max height so UIKit's
+        // popover sizing keeps the full top/bottom padding instead of clipping inside a ScrollView.
+        ViewThatFits(in: .vertical) {
+            cards
+            ScrollView {
+                cards
+            }
+            .frame(height: 480)
+        }
+        .frame(width: popoverWidth)
+        .frame(maxHeight: 480)
         .tint(Theme.accent)
         .task { await accountManager.refreshMemberships() }
         .modifier(PopoverOnCompact())
@@ -860,7 +903,7 @@ struct AccountSwitcherPopover: View {
 
     private func switcherRow(_ identity: AccountCardIdentity, isOn: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            SwitcherCard(identity: identity, isOn: isOn)
+            SwitcherCard(identity: identity, isOn: isOn, cornerRadius: cardCornerRadius)
         }
         .buttonStyle(SwitcherCardButtonStyle())
         .disabled(accountManager.isSwitching)
@@ -882,6 +925,14 @@ struct AccountSwitcherGlassPill: View {
     @ObservedObject private var aggregateMode = AggregateMode.shared
     @State private var showPopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static var popoverArrowEdge: Edge {
+        #if os(iOS)
+        return .top
+        #else
+        return .bottom
+        #endif
+    }
 
     private var height: CGFloat { FloatingGlassCircleButton.defaultDiameter }
 
@@ -927,7 +978,7 @@ struct AccountSwitcherGlassPill: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformCount)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showPopover, arrowEdge: .bottom) { AccountSwitcherPopover() }
+        .popover(isPresented: $showPopover, arrowEdge: Self.popoverArrowEdge) { AccountSwitcherPopover() }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }

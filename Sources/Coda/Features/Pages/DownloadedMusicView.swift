@@ -20,6 +20,7 @@ struct DownloadedMusicView: View {
     @State private var isRemoving = false
     #if os(iOS)
     @State private var isScanningLocal = false
+    @Environment(\.scenePhase) private var scenePhase
     #endif
 
     init(collectionID: String? = nil) {
@@ -88,7 +89,6 @@ struct DownloadedMusicView: View {
                 .disabled(isRemoving)
             }
         }
-        .id(phoneLayout.isEnabled ? isSelecting : false)
         .onChange(of: sort) { newSort in
             UserDefaults.standard.set(newSort.rawValue, forKey: Self.sortStorageKey(for: collectionID))
         }
@@ -97,11 +97,11 @@ struct DownloadedMusicView: View {
             if isSelecting && phoneLayout.isEnabled {
                 selectionHeader(tracks: displayed)
                     .padding(.vertical, 10)
-                    .background(.bar)
+                    .background(.ultraThinMaterial)
                     .overlay(alignment: .bottom) { Divider() }
             }
         }
-        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled && !isSelecting)
+        .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled && !isSelecting ? .top : [])
         #endif
         .loadingCrossfade(!downloads.isReady && downloads.errorMessage == nil)
@@ -119,10 +119,23 @@ struct DownloadedMusicView: View {
         #endif
         .panelRefresh(key: "downloads") { force in
             await downloads.start()
+            #if os(iOS)
+            if force, collectionID == nil, SettingsManager.shared.autoScanLocalMusic {
+                await runLocalScan(automatic: true)
+            }
+            #endif
             guard let ticket = refreshGate.begin(key: "downloads", lifetime: 60, force: force) else { return }
             await downloads.refreshLibrary()
             refreshGate.finish(ticket, success: true)
         }
+        #if os(iOS)
+        .task(id: "\(collectionID ?? "all")|\(scenePhase == .active)") {
+            guard scenePhase == .active, collectionID == nil,
+                  SettingsManager.shared.autoScanLocalMusic else { return }
+            await downloads.start()
+            await runLocalScan(automatic: true)
+        }
+        #endif
         .toolbar {
             if !trackLayout.usesPanel || isSelecting {
                 ToolbarItem(placement: .primaryAction) {
@@ -199,13 +212,21 @@ struct DownloadedMusicView: View {
 
     #if os(iOS)
     private func startLocalScan() {
+        Task { await runLocalScan(automatic: false) }
+    }
+
+    private func runLocalScan(automatic: Bool) async {
         guard !isScanningLocal else { return }
         isScanningLocal = true
-        Task {
-            defer { isScanningLocal = false }
-            let count = await downloads.scanLocalImportedMusic()
-            if count > 0 {
-                ToastCenter.shared.show(String(localized: "已扫描本地，共 \(count) 首"))
+        defer { isScanningLocal = false }
+        let result = await downloads.scanLocalImportedMusic()
+        if automatic {
+            if result.added > 0 {
+                ToastCenter.shared.show(String(localized: "已扫描本地，新增 \(result.added) 首"))
+            }
+        } else {
+            if result.total > 0 {
+                ToastCenter.shared.show(String(localized: "已扫描本地，新增 \(result.added) 首，共 \(result.total) 首"))
             } else {
                 ToastCenter.shared.show(String(localized: "未在“文件 - Coda”中发现本地音频"))
             }
