@@ -284,7 +284,7 @@ private struct GeneralSettingsPage: View {
             Section {
                 toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
                 toggle("锁屏歌词", detail: "在锁屏、控制中心与车载歌名位置实时显示当前歌词", isOn: $settings.showLockScreenLyrics)
-                toggle("允许与其他应用同时播放", detail: "锁屏、控制中心与车载将不显示播放的歌曲", isOn: $settings.mixWithOtherApps)
+                toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛：播放其他应用声音后自动让出，对方结束后自动恢复播控与播放", isOn: $settings.mixWithOtherApps)
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
@@ -442,13 +442,30 @@ private struct MergedRoamingSettingsPage: View {
 }
 
 private struct CustomSourcesSettingsPage: View {
+    @ObservedObject private var settings = SettingsManager.shared
     @StateObject private var presentation = CustomSourcesPresentation()
     @StateObject private var fileImporter = FilePicker()
 
     var body: some View {
         // Alerts hang off the container, not the Form, so they survive List updates.
         VStack(spacing: 0) {
-            SettingsPageForm { CustomSourcesSection(presentation: presentation) }
+            SettingsPageForm {
+                Section {
+                    Toggle(isOn: $settings.preferOriginPlatformSource) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("优先使用歌曲所属原平台音源")
+                            Text("开启后先请求歌曲原属平台的官方高清流，满足期望音质则直接秒播、不额外消耗自定义源额度；不满足时再并发竞速其他平台与自定义源")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(Theme.accent)
+                } header: {
+                    Text("音源解析策略")
+                }
+                CustomSourcesSection(presentation: presentation)
+                SourceRepositorySection()
+            }
                 .filePickerHost(fileImporter)
         }
         .modifier(CustomSourcesPresenter(presentation: presentation))

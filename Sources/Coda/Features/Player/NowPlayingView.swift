@@ -86,7 +86,7 @@ struct NowPlayingView: View {
     }
     @State private var iPadComments: SongCommentsStore?
     @State private var playlistTrack: Track?
-    private enum ActionBarSheet: Identifiable {
+    private enum ActionBarSheet: Identifiable, Equatable {
         case audioStudio
 
         var id: String { "audioStudio" }
@@ -127,7 +127,8 @@ struct NowPlayingView: View {
             .sheet(item: $activeActionSheet) { _ in
                 AudioStudioSheet(initialTab: .effects)
                     .environmentObject(player)
-                    .preferredColorScheme(.dark)
+                    .environment(\.colorScheme, backgroundColorScheme)
+                    .preferredColorScheme(backgroundColorScheme)
             }
             #if os(macOS)
             .overlay(alignment: .top) {
@@ -1151,7 +1152,7 @@ struct NowPlayingView: View {
 
         case .audioStudio:
             iPadPanelButton("slider.horizontal.3", label: "专业音效 / EQ",
-                            selected: audioStudio.fxEnabled) {
+                            selected: activeActionSheet == .audioStudio) {
                 activeActionSheet = .audioStudio
             }
 

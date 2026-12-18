@@ -160,6 +160,37 @@ final class NowPlayingManager {
             AccountStore.shared.isLiked(track.id)
     }
 
+    /// Re-enables remote command events and commands so Lock Screen /
+    /// Control Center / Dynamic Island controls return immediately after
+    /// another app's audio finished.
+    func reassertRemoteCommands() {
+        #if os(iOS)
+        UIApplication.shared.beginReceivingRemoteControlEvents()
+        #endif
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+        center.likeCommand.isEnabled = true
+    }
+
+    /// Re-pushes the current Now Playing metadata and playback state without
+    /// reloading artwork, used when reclaiming playback after another app.
+    func forceRefresh(player: PlayerService) {
+        reassertRemoteCommands()
+        guard player.currentTrack != nil else { return }
+        let rate = player.isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0
+        let elapsed = player.livePlaybackTime
+        elapsedAnchor = (elapsed, rate, ProcessInfo.processInfo.systemUptime)
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = rate
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = rate > 0 ? .playing : .paused
+    }
+
     func updateMetadata(for track: Track, duration: TimeInterval) {
         #if os(iOS)
         baseTitle = track.name

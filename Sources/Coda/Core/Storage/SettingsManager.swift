@@ -226,6 +226,7 @@ final class SettingsManager: ObservableObject {
         static let preferSpatialAudio = "settings.preferSpatialAudio"
         static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
         static let sourceMode = "settings.playbackSourceMode"
+        static let preferOriginPlatformSource = "settings.preferOriginPlatformSource"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
@@ -251,6 +252,7 @@ final class SettingsManager: ObservableObject {
         static let motionCover = "settings.motionCover"
         static let keepNowPlayingAwake = "settings.keepNowPlayingAwake"
         static let mixWithOtherApps = "settings.mixWithOtherApps"
+        static let mixWithOtherAppsMigratedV2 = "settings.mixWithOtherAppsMigratedV2"
         static let showLockScreenLyrics = "settings.showLockScreenLyrics"
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
@@ -320,6 +322,14 @@ final class SettingsManager: ObservableObject {
 
     @Published var playbackSourceMode: PlaybackSourceMode {
         didSet { RunLog.setting("音源模式", oldValue, playbackSourceMode); UserDefaults.standard.set(playbackSourceMode.rawValue, forKey: Keys.sourceMode) }
+    }
+
+    /// Prefers the track's originating platform official API before racing other platforms/custom sources.
+    @Published var preferOriginPlatformSource: Bool {
+        didSet {
+            RunLog.setting("优先使用歌曲所属原平台音源", oldValue, preferOriginPlatformSource)
+            UserDefaults.standard.set(preferOriginPlatformSource, forKey: Keys.preferOriginPlatformSource)
+        }
     }
 
     private var isApplyingLevel = false
@@ -516,10 +526,12 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("播放页常亮", oldValue, keepNowPlayingAwake); UserDefaults.standard.set(keepNowPlayingAwake, forKey: Keys.keepNowPlayingAwake) }
     }
 
-    /// Play alongside other apps' audio. The system does not treat a mixable
-    /// app as the Now Playing app, so the lock screen and CarPlay lose the song.
+    /// Smart coexistence with other apps' audio: never pins raw
+    /// `.mixWithOthers` (which strips Lock Screen / Control Center / Dynamic
+    /// Island controls); instead yields on interruption and reclaims Now
+    /// Playing + resumes playback once the other app stops.
     @Published var mixWithOtherApps: Bool {
-        didSet { RunLog.setting("与其他应用同时播放", oldValue, mixWithOtherApps); UserDefaults.standard.set(mixWithOtherApps, forKey: Keys.mixWithOtherApps) }
+        didSet { RunLog.setting("与其他应用智能切换播放", oldValue, mixWithOtherApps); UserDefaults.standard.set(mixWithOtherApps, forKey: Keys.mixWithOtherApps) }
     }
 
     @Published var showLockScreenLyrics: Bool {
@@ -651,6 +663,7 @@ final class SettingsManager: ObservableObject {
         }
         preferSpatialAudio = defaults.bool(forKey: Keys.preferSpatialAudio)
         playbackSourceMode = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) ?? .auto
+        preferOriginPlatformSource = defaults.object(forKey: Keys.preferOriginPlatformSource) as? Bool ?? false
         defaults.removeObject(forKey: Keys.autoPreferSource)
         downloadQuality = defaults.string(forKey: Keys.downloadQuality).flatMap(DownloadQuality.init) ?? .followPlayback
         enableAudioCache = defaults.object(forKey: Keys.enableAudioCache) as? Bool ?? true
@@ -688,7 +701,13 @@ final class SettingsManager: ObservableObject {
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
-        mixWithOtherApps = defaults.bool(forKey: Keys.mixWithOtherApps)
+        if !defaults.bool(forKey: Keys.mixWithOtherAppsMigratedV2) {
+            defaults.set(true, forKey: Keys.mixWithOtherAppsMigratedV2)
+            defaults.set(true, forKey: Keys.mixWithOtherApps)
+            mixWithOtherApps = true
+        } else {
+            mixWithOtherApps = defaults.object(forKey: Keys.mixWithOtherApps) as? Bool ?? true
+        }
         showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
@@ -785,5 +804,43 @@ enum PlayerActionBarItem: String, CaseIterable, Identifiable, Codable, Sendable 
     static func decoded(from rawValues: [String]) -> [PlayerActionBarItem] {
         let parsed = rawValues.compactMap(PlayerActionBarItem.init(rawValue:))
         return normalized(parsed)
+    }
+}
+
+/// Pure policy governing smart audio coexistence with third-party apps (Douyin, Bilibili,
+/// WeChat voice, Safari videos, games) while preserving Lock Screen, Control Center, and
+/// Dynamic Island playback controls.
+enum AudioInterruptionRecoveryPolicy {
+    static let maxImplicitAutoResumeSeconds: TimeInterval = 180
+    static let requiredSilentWatcherTicks: Int = 2
+
+    static func shouldReclaimNowPlaying(
+        smartCoexistence: Bool,
+        hasCurrentTrack: Bool,
+        otherAudioPlaying: Bool
+    ) -> Bool {
+        guard smartCoexistence, hasCurrentTrack, !otherAudioPlaying else { return false }
+        return true
+    }
+
+    static func shouldAutoResume(
+        smartCoexistence: Bool,
+        wasPlayingBeforeInterruption: Bool,
+        hasShouldResumeOption: Bool,
+        interruptionDuration: TimeInterval,
+        otherAudioPlaying: Bool
+    ) -> Bool {
+        guard wasPlayingBeforeInterruption, !otherAudioPlaying else { return false }
+        if hasShouldResumeOption { return true }
+        guard smartCoexistence else { return false }
+        return interruptionDuration >= 0 && interruptionDuration <= maxImplicitAutoResumeSeconds
+    }
+
+    static func shouldTriggerWatcherRecovery(
+        consecutiveSilentTicks: Int,
+        otherAudioPlaying: Bool,
+        smartCoexistence: Bool
+    ) -> Bool {
+        smartCoexistence && !otherAudioPlaying && consecutiveSilentTicks >= requiredSilentWatcherTicks
     }
 }
