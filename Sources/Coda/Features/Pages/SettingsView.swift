@@ -294,7 +294,11 @@ private struct GeneralSettingsPage: View {
             Section {
                 toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
                 toggle("锁屏歌词", detail: "在锁屏、控制中心与车载歌名位置实时显示当前歌词", isOn: $settings.showLockScreenLyrics)
-                toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛：播放其他应用声音后自动让出，对方结束后自动恢复播控与播放", isOn: $settings.mixWithOtherApps)
+                toggle("锁屏全屏封面（Heartbeat 同款 · 3:4 人脸构图）", detail: "iOS 26+ 锁屏界面铺满全屏专辑封面；自动按 3:4 人脸/主体智能构图生成高清全屏锁屏封面并预热下一首", isOn: $settings.lockScreenFullScreenArtworkEnabled)
+                if settings.lockScreenFullScreenArtworkEnabled {
+                    toggle("Vision 人脸/主体智能构图", detail: "自动识别专辑封面中的人物面部或视觉主体，避免锁屏竖版裁剪切到人脸", isOn: $settings.lockScreenFaceFramingEnabled)
+                }
+                toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛；发微信/QQ 语音时绝不抢占麦克风，发完语音自动无缝恢复音乐", isOn: $settings.mixWithOtherApps)
                 toggle("专属精选推荐小方块模式", detail: "将首页专属精选推荐卡片改为紧凑小方块横向滑动展示，支持长按拖动排序", isOn: $settings.compactFeaturedCards)
                 if !settings.featuredCardOrder.isEmpty {
                     Button("恢复专属精选推荐默认排序") {

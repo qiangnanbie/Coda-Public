@@ -256,6 +256,8 @@ final class SettingsManager: ObservableObject {
         static let mixWithOtherApps = "settings.mixWithOtherApps"
         static let mixWithOtherAppsMigratedV2 = "settings.mixWithOtherAppsMigratedV2"
         static let showLockScreenLyrics = "settings.showLockScreenLyrics"
+        static let lockScreenFullScreenArtworkEnabled = "settings.lockScreenFullScreenArtworkEnabled"
+        static let lockScreenFaceFramingEnabled = "settings.lockScreenFaceFramingEnabled"
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
@@ -550,6 +552,27 @@ final class SettingsManager: ObservableObject {
         didSet { RunLog.setting("锁屏歌词", oldValue, showLockScreenLyrics); UserDefaults.standard.set(showLockScreenLyrics, forKey: Keys.showLockScreenLyrics) }
     }
 
+    /// Enables iOS 26+ full-screen lock screen cover (3:4) generated from the square cover.
+    @Published var lockScreenFullScreenArtworkEnabled: Bool {
+        didSet {
+            RunLog.setting("锁屏全屏封面与动态封面", oldValue, lockScreenFullScreenArtworkEnabled)
+            UserDefaults.standard.set(lockScreenFullScreenArtworkEnabled, forKey: Keys.lockScreenFullScreenArtworkEnabled)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+        }
+    }
+
+    /// Uses Vision face/saliency framing for full-screen Lock Screen artwork (default ON).
+    @Published var lockScreenFaceFramingEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(lockScreenFaceFramingEnabled, forKey: Keys.lockScreenFaceFramingEnabled)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+        }
+    }
+
     /// Match albums with Apple Music's motion artwork and fill the iPhone
     /// player's artwork page with it. Experimental, so off until chosen.
     @Published var motionCoverEnabled: Bool {
@@ -816,6 +839,8 @@ final class SettingsManager: ObservableObject {
             mixWithOtherApps = defaults.object(forKey: Keys.mixWithOtherApps) as? Bool ?? true
         }
         showLockScreenLyrics = defaults.object(forKey: Keys.showLockScreenLyrics) as? Bool ?? true
+        lockScreenFullScreenArtworkEnabled = defaults.object(forKey: Keys.lockScreenFullScreenArtworkEnabled) as? Bool ?? true
+        lockScreenFaceFramingEnabled = defaults.object(forKey: Keys.lockScreenFaceFramingEnabled) as? Bool ?? true
         motionCoverEnabled = defaults.bool(forKey: Keys.motionCover)
         motionCoverDataSaverEnabled = defaults.bool(forKey: Keys.motionCoverDataSaver)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
@@ -940,9 +965,17 @@ enum AudioInterruptionRecoveryPolicy {
     static func shouldReclaimNowPlaying(
         smartCoexistence: Bool,
         hasCurrentTrack: Bool,
-        otherAudioPlaying: Bool
+        otherAudioPlaying: Bool,
+        isAudioSessionInterrupted: Bool = false,
+        isAppActive: Bool = true,
+        hasVoiceMicRoute: Bool = false
     ) -> Bool {
-        guard smartCoexistence, hasCurrentTrack, !otherAudioPlaying else { return false }
+        guard smartCoexistence,
+              hasCurrentTrack,
+              isAppActive,
+              !otherAudioPlaying,
+              !isAudioSessionInterrupted,
+              !hasVoiceMicRoute else { return false }
         return true
     }
 
@@ -962,8 +995,82 @@ enum AudioInterruptionRecoveryPolicy {
     static func shouldTriggerWatcherRecovery(
         consecutiveSilentTicks: Int,
         otherAudioPlaying: Bool,
-        smartCoexistence: Bool
+        smartCoexistence: Bool,
+        sawOtherAudioActive: Bool = true,
+        isAudioSessionInterrupted: Bool = false
     ) -> Bool {
-        smartCoexistence && !otherAudioPlaying && consecutiveSilentTicks >= requiredSilentWatcherTicks
+        guard smartCoexistence, sawOtherAudioActive, !otherAudioPlaying, !isAudioSessionInterrupted else {
+            return false
+        }
+        return consecutiveSilentTicks >= requiredSilentWatcherTicks
+    }
+}
+
+/// Pure policy preventing Coda from ever stealing or blocking iOS microphone sessions
+/// (WeChat/QQ voice messages, voice-to-text input, system keyboard dictation, phone calls, Siri)
+/// whether music is paused, idle, or playing in the background.
+enum AudioSessionActivationPolicy {
+    enum RouteChangeKind: Equatable {
+        case newDeviceAvailable
+        case oldDeviceUnavailable
+        case categoryChange
+        case override
+        case other
+    }
+
+    /// Reacting to `.categoryChange` or `.override` by calling `setCategory(.playback)` + `setActive(true)`
+    /// immediately hijacks WeChat/QQ/dictation `.playAndRecord` microphone sessions even when Coda is paused.
+    static func shouldReactivateOnRouteChange(
+        kind: RouteChangeKind,
+        isPlaying: Bool,
+        isInterrupted: Bool,
+        hasVoiceMicRoute: Bool
+    ) -> Bool {
+        guard kind == .newDeviceAvailable else { return false }
+        return isPlaying && !isInterrupted && !hasVoiceMicRoute
+    }
+
+    /// Deactivate the iOS audio session cleanly when entering background while not playing
+    /// (unless temporarily paused by headphone ear-detection waiting for automatic ear-in resume).
+    static func shouldDeactivateOnBackground(
+        isPlaying: Bool,
+        hasPendingHeadphoneAutoResume: Bool
+    ) -> Bool {
+        !isPlaying && !hasPendingHeadphoneAutoResume
+    }
+
+    /// Automatic refreshes may only re-activate `AVAudioSession` while actively playing and uninterrupted.
+    static func shouldActivateOnCarRefresh(
+        userInitiated: Bool,
+        isPlaying: Bool,
+        isInterrupted: Bool,
+        isAppActive: Bool,
+        hasVoiceMicRoute: Bool
+    ) -> Bool {
+        guard !isInterrupted, !hasVoiceMicRoute else { return false }
+        if userInitiated {
+            return isAppActive
+        }
+        return isPlaying
+    }
+
+    /// Guard interruption-end resumption against active secondary-audio silence hints or active voice-mic routes.
+    static func shouldResumeAfterInterruptionEnd(
+        smartCoexistence: Bool,
+        wasPlayingBeforeInterruption: Bool,
+        hasShouldResumeOption: Bool,
+        interruptionDuration: TimeInterval,
+        otherAudioPlaying: Bool,
+        secondaryAudioShouldBeSilenced: Bool,
+        hasVoiceMicRoute: Bool
+    ) -> Bool {
+        guard !secondaryAudioShouldBeSilenced, !hasVoiceMicRoute else { return false }
+        return AudioInterruptionRecoveryPolicy.shouldAutoResume(
+            smartCoexistence: smartCoexistence,
+            wasPlayingBeforeInterruption: wasPlayingBeforeInterruption,
+            hasShouldResumeOption: hasShouldResumeOption,
+            interruptionDuration: interruptionDuration,
+            otherAudioPlaying: otherAudioPlaying
+        )
     }
 }
