@@ -246,6 +246,8 @@ struct IOSMiniPlayerBar: View {
     }
 
     @EnvironmentObject private var player: PlayerService
+    /// Drives the live synced lyric line shown in the mini-player subtitle.
+    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     let presentation: Presentation
     /// Marks the bar as the Now Playing zoom source (bars that draw their own glass).
     var transitionNamespace: Namespace.ID? = nil
@@ -272,6 +274,16 @@ struct IOSMiniPlayerBar: View {
         }
     }
 
+    /// Current synced lyric line for the mini-player subtitle (nil falls back to the artist).
+    private var liveLyricLine: String? {
+        guard player.hasCurrentTrack,
+              let lines = player.lyrics?.lines,
+              let index = lyricsCursor.activeIndex,
+              lines.indices.contains(index) else { return nil }
+        let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     // Cover, type, control sizes and spacing: expanded keeps MeloX's iOS bar;
     // collapsed inline (`⭕️播放栏⭕️`) mirrors Apple Music's full-height inline pill.
     private var content: some View {
@@ -284,6 +296,7 @@ struct IOSMiniPlayerBar: View {
                 isFMMode: player.isFMMode,
                 hasCurrentTrack: player.hasCurrentTrack,
                 artworkSize: artworkSize,
+                liveLyric: liveLyricLine,
                 accessibilityLabel: nowPlayingAccessibilityLabel,
                 onTap: showNowPlaying,
                 onNext: player.next,
@@ -431,6 +444,7 @@ private struct MiniPlayerSwipeCarousel: View {
     let isFMMode: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
+    let liveLyric: String?
     let accessibilityLabel: String
     let onTap: () -> Void
     let onNext: () -> Void
@@ -447,6 +461,7 @@ private struct MiniPlayerSwipeCarousel: View {
                 isFMMode: isFMMode,
                 hasCurrentTrack: hasCurrentTrack,
                 artworkSize: artworkSize,
+                liveLyric: liveLyric,
                 onTap: onTap,
                 onNext: onNext,
                 onPrevious: onPrevious,
@@ -468,7 +483,7 @@ private struct MiniPlayerSwipeCarousel: View {
 
     private var expandedSummaryButton: some View {
         Button(action: onTap) {
-            MiniPlayerCurrentRow(track: current, isInline: isInline, artworkSize: artworkSize)
+            MiniPlayerCurrentRow(track: current, isInline: isInline, artworkSize: artworkSize, liveLyric: liveLyric)
                 .equatable()
                 .contentShape(Rectangle())
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -488,6 +503,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
     let isFMMode: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
+    let liveLyric: String?
     let onTap: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
@@ -504,7 +520,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         view.onSwipeUp = onSwipeUp
         view.isFMMode = isFMMode
         view.hasCurrentTrack = hasCurrentTrack
-        view.update(current: current, previous: previous, next: next, artworkSize: artworkSize)
+        view.update(current: current, previous: previous, next: next, artworkSize: artworkSize, liveLyric: liveLyric)
     }
 
     final class CarouselView: UIView, UIGestureRecognizerDelegate {
@@ -525,6 +541,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var currentSnapshot: MiniPlayerTrackSnapshot?
         private var previousSnapshot: MiniPlayerTrackSnapshot?
         private var nextSnapshot: MiniPlayerTrackSnapshot?
+        private var liveLyricLine: String?
         private var isCommitting = false
         private var dragAxis: Axis?
         private let gap: CGFloat = 12
@@ -576,14 +593,20 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             current: MiniPlayerTrackSnapshot,
             previous: MiniPlayerTrackSnapshot?,
             next: MiniPlayerTrackSnapshot?,
-            artworkSize: CGFloat
+            artworkSize: CGFloat,
+            liveLyric: String?
         ) {
             hasPrev = previous != nil
             hasNext = next != nil
 
-            if currentSnapshot != current {
+            let currentChanged = currentSnapshot != current
+            if currentChanged {
                 currentSnapshot = current
                 currentSlot.configure(track: current, artworkSize: artworkSize)
+            }
+            if liveLyricLine != liveLyric || currentChanged {
+                liveLyricLine = liveLyric
+                currentSlot.applyLiveLyric(liveLyric)
             }
             if previousSnapshot != previous {
                 previousSnapshot = previous
@@ -684,6 +707,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                         if let incomingSnapshot {
                             self.currentSnapshot = incomingSnapshot
                             self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot)
+                            self.liveLyricLine = nil
                         }
                         self.trackStrip.transform = .identity
                         self.isCommitting = false
@@ -741,6 +765,14 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 primaryLabel.text = text
                 duplicateLabel.text = text
                 setNeedsLayout()
+            }
+        }
+
+        func setText(_ value: String, color: UIColor) {
+            primaryLabel.textColor = color
+            duplicateLabel.textColor = color
+            if text != value {
+                text = value
             }
         }
 
@@ -913,6 +945,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var marqueeWorkItem: DispatchWorkItem?
         private var isMarqueePaused = false
         private var lastLaidOutTextWidth: CGFloat = 0
+        private var currentArtist: String = ""
+        private var currentLyric: String?
 
         init(allowsMarquee: Bool) {
             self.allowsMarquee = allowsMarquee
@@ -972,7 +1006,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
             currentArtworkSize = artworkSize
             titleLine.text = track.name
-            artistLine.text = track.artistNames
+            currentArtist = track.artistNames
+            currentLyric = nil
+            artistLine.setText(track.artistNames, color: UIColor.label.withAlphaComponent(0.62))
             setNeedsLayout()
             layoutIfNeeded()
             scheduleMarqueeIfNeeded()
@@ -998,8 +1034,26 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
             titleLine.text = track.name
-            artistLine.text = track.artistNames
+            currentArtist = track.artistNames
+            currentLyric = nil
+            artistLine.setText(track.artistNames, color: UIColor.label.withAlphaComponent(0.62))
             isMarqueePaused = false
+            setNeedsLayout()
+            layoutIfNeeded()
+            scheduleMarqueeIfNeeded()
+        }
+
+        /// Shows the current synced lyric line in the subtitle slot (artist when absent).
+        func applyLiveLyric(_ lyric: String?) {
+            let trimmed = lyric?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let next = (trimmed?.isEmpty == false) ? trimmed : nil
+            guard next != currentLyric else { return }
+            currentLyric = next
+            if let next {
+                artistLine.setText(next, color: UIColor(Theme.accent))
+            } else {
+                artistLine.setText(currentArtist, color: UIColor.label.withAlphaComponent(0.62))
+            }
             setNeedsLayout()
             layoutIfNeeded()
             scheduleMarqueeIfNeeded()
@@ -1050,8 +1104,11 @@ private struct MiniPlayerCurrentRow: View, Equatable {
     let track: MiniPlayerTrackSnapshot
     let isInline: Bool
     let artworkSize: CGFloat
+    let liveLyric: String?
 
     var body: some View {
+        let secondaryText = liveLyric ?? track.artistNames
+        let isLyric = liveLyric != nil
         HStack(spacing: isInline ? 8 : 9) {
             CachedAsyncImage(url: track.picUrl?.resizedImageURL(128))
                 .frame(width: artworkSize, height: artworkSize)
@@ -1059,7 +1116,7 @@ private struct MiniPlayerCurrentRow: View, Equatable {
                 .shadow(color: isInline ? .clear : .black.opacity(0.15), radius: isInline ? 0 : 4, y: isInline ? 0 : 1)
 
             SyncedMarqueePair(
-                resetKey: "\(track.id)-\(track.name)-\(track.artistNames)-\(isInline)",
+                resetKey: "\(track.id)-\(track.name)-\(secondaryText)-\(isInline)",
                 spacing: 0,
                 alignment: .leading,
                 showsSecondary: !isInline
@@ -1071,9 +1128,9 @@ private struct MiniPlayerCurrentRow: View, Equatable {
             } secondary: {
                 // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
                 // vibrancy does not delay rendering the artist name after dismissing Now Playing.
-                Text(track.artistNames)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.primary.opacity(0.62))
+                Text(secondaryText)
+                    .font(.system(size: 12, weight: isLyric ? .medium : .regular))
+                    .foregroundStyle(isLyric ? Theme.accent : Color.primary.opacity(0.62))
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

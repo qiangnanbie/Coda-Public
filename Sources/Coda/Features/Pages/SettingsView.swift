@@ -276,6 +276,13 @@ private struct GeneralSettingsPage: View {
                 if settings.showDesktopLyrics {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
                 }
+                Toggle("专属精选推荐小方块模式", isOn: $settings.compactFeaturedCards)
+                if !settings.featuredCardOrder.isEmpty {
+                    Button("恢复专属精选推荐默认排序") {
+                        settings.resetFeaturedCardOrder()
+                        ToastCenter.shared.show("已恢复专属精选推荐默认排序")
+                    }
+                }
             } footer: {
                 Text("在屏幕上悬浮显示当前歌词，可拖动调整位置")
             }
@@ -288,6 +295,13 @@ private struct GeneralSettingsPage: View {
                 toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
                 toggle("锁屏歌词", detail: "在锁屏、控制中心与车载歌名位置实时显示当前歌词", isOn: $settings.showLockScreenLyrics)
                 toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛：播放其他应用声音后自动让出，对方结束后自动恢复播控与播放", isOn: $settings.mixWithOtherApps)
+                toggle("专属精选推荐小方块模式", detail: "将首页专属精选推荐卡片改为紧凑小方块横向滑动展示，支持长按拖动排序", isOn: $settings.compactFeaturedCards)
+                if !settings.featuredCardOrder.isEmpty {
+                    Button("恢复专属精选推荐默认排序") {
+                        settings.resetFeaturedCardOrder()
+                        ToastCenter.shared.show("已恢复专属精选推荐默认排序")
+                    }
+                }
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }

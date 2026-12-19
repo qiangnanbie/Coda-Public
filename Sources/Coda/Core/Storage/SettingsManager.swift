@@ -278,6 +278,8 @@ final class SettingsManager: ObservableObject {
         static let aggregateRoamingSelections = "settings.aggregateRoamingSelections"
         static let aggregateRoamingWeights = "settings.aggregateRoamingWeights"
         static let aggregateRoamingTasteBoostEnabled = "settings.aggregateRoamingTasteBoostEnabled"
+        static let compactFeaturedCards = "settings.compactFeaturedCards"
+        static let featuredCardOrder = "settings.featuredCardOrder"
     }
 
     /// The tier the current network asks for. Set by the network's slider;
@@ -673,6 +675,65 @@ final class SettingsManager: ObservableObject {
         }
     }
 
+    /// Home 「专属精选推荐」 compact small-square mode (displayed as a horizontal row).
+    @Published var compactFeaturedCards: Bool {
+        didSet {
+            RunLog.setting("专属精选推荐小方块模式", oldValue, compactFeaturedCards)
+            UserDefaults.standard.set(compactFeaturedCards, forKey: Keys.compactFeaturedCards)
+        }
+    }
+
+    /// User-dragged order of the home featured cards (card ids).
+    @Published var featuredCardOrder: [String] {
+        didSet {
+            UserDefaults.standard.set(featuredCardOrder, forKey: Keys.featuredCardOrder)
+        }
+    }
+
+    func orderedFeatureSlots(_ slots: [AggregateFeatureSlot]) -> [AggregateFeatureSlot] {
+        guard !featuredCardOrder.isEmpty else { return slots }
+        let rankMap = Dictionary(uniqueKeysWithValues: featuredCardOrder.enumerated().map { ($0.element, $0.offset) })
+        let baseUnordered = featuredCardOrder.count
+        let basePlaceholder = featuredCardOrder.count + slots.count + 100
+        return slots.enumerated().sorted { lhs, rhs in
+            let lr: Int
+            if let explicit = rankMap[lhs.element.id] {
+                lr = explicit
+            } else if lhs.element.feature != nil {
+                lr = baseUnordered + lhs.offset
+            } else {
+                lr = basePlaceholder + lhs.offset
+            }
+            let rr: Int
+            if let explicit = rankMap[rhs.element.id] {
+                rr = explicit
+            } else if rhs.element.feature != nil {
+                rr = baseUnordered + rhs.offset
+            } else {
+                rr = basePlaceholder + rhs.offset
+            }
+            if lr != rr { return lr < rr }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
+    func moveFeaturedCard(draggedID: String, toTargetID targetID: String, currentIDs: [String]) {
+        guard draggedID != targetID else { return }
+        var order = currentIDs
+        for existing in featuredCardOrder where !order.contains(existing) {
+            order.append(existing)
+        }
+        guard let fromIdx = order.firstIndex(of: draggedID),
+              let toIdx = order.firstIndex(of: targetID) else { return }
+        let item = order.remove(at: fromIdx)
+        order.insert(item, at: toIdx)
+        featuredCardOrder = order
+    }
+
+    func resetFeaturedCardOrder() {
+        featuredCardOrder = []
+    }
+
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
     /// Retained for compatibility with existing views and older sync records.
@@ -790,6 +851,8 @@ final class SettingsManager: ObservableObject {
             aggregateRoamingWeights = [:]
         }
         aggregateRoamingTasteBoostEnabled = defaults.object(forKey: Keys.aggregateRoamingTasteBoostEnabled) as? Bool ?? true
+        compactFeaturedCards = defaults.object(forKey: Keys.compactFeaturedCards) as? Bool ?? false
+        featuredCardOrder = defaults.stringArray(forKey: Keys.featuredCardOrder) ?? []
         mergedCollectionEnabled = defaults.object(forKey: Keys.mergedCollectionEnabled) as? Bool ?? true
         mergedCollectionIncludeAllLiked = defaults.object(forKey: Keys.mergedCollectionIncludeAllLiked) as? Bool ?? true
         mergedCollectionDedupSameSong = defaults.object(forKey: Keys.mergedCollectionDedupSameSong) as? Bool ?? true

@@ -1626,7 +1626,8 @@ final class PlayerService: ObservableObject {
             return .milliseconds(500)
         }
         #endif
-        return showsLyrics ? .milliseconds(33) : .milliseconds(200)
+        // Outside the player page the mini player still shows the live synced lyric line.
+        return showsLyrics ? .milliseconds(33) : .milliseconds(180)
     }
 
     private func syncSpectrumSamplingEnabled() {
