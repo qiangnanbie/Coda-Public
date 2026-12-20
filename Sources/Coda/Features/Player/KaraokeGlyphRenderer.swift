@@ -7,8 +7,9 @@ import SwiftUI
 struct KaraokeGlyphRenderer {
     struct Tile {
         let image: CGImage
-        var glowImage: CGImage?
         let rect: CGRect
+        let padLeft: CGFloat
+        let padRight: CGFloat
         let timings: [LyricTimingTextAttribute]
         /// Outside this span the glyph is wholly unsung or wholly settled.
         let begin: TimeInterval
@@ -17,10 +18,11 @@ struct KaraokeGlyphRenderer {
         /// frame made Core Graphics run a CPU Gaussian blur on the main thread.
         let glow = GlowCache()
 
-        init(image: CGImage, rect: CGRect, timings: [LyricTimingTextAttribute]) {
+        init(image: CGImage, rect: CGRect, padLeft: CGFloat = 0, padRight: CGFloat = 0, timings: [LyricTimingTextAttribute]) {
             self.image = image
-            self.glowImage = nil
             self.rect = rect
+            self.padLeft = padLeft
+            self.padRight = padRight
             self.timings = timings
             begin = timings.map { min($0.startTime, $0.syllableStartTime, $0.wordStartTime) }.min() ?? 0
             finish = timings.map { timing in
@@ -68,23 +70,26 @@ struct KaraokeGlyphRenderer {
         func glow(for tile: Tile, blur: CGFloat, scale: CGFloat) -> Glow? {
             if built { return value }
             built = true
-            let pad = ceil(blur * 1.6 * scale)
-            let width = Int(ceil(tile.rect.width * scale) + pad * 2)
-            let height = Int(ceil(tile.rect.height * scale) + pad * 2)
+            // Soft bloom doesn't benefit from 3x retina sampling; capping at 1.5x cuts
+            // per-glyph CPU Gaussian blur cost and backing memory by ~4x on 3x phones.
+            let glowScale = min(scale, 1.5)
+            let pad = ceil(blur * 1.6 * glowScale)
+            let width = Int(ceil(tile.rect.width * glowScale) + pad * 2)
+            let height = Int(ceil(tile.rect.height * glowScale) + pad * 2)
             guard width > 0, height > 0, width < 8192, height < 8192,
                   let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                     bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
-            let drawRect = CGRect(x: pad, y: pad, width: CGFloat(tile.image.width),
-                                  height: CGFloat(tile.image.height))
+            let drawRect = CGRect(x: pad, y: pad, width: tile.rect.width * glowScale,
+                                  height: tile.rect.height * glowScale)
             // Two-pass pre-baked bloom (wide outer aura + tight luminous core)
             // rendered once per tile: zero extra per-frame CPU blur cost.
-            bitmap.setShadow(offset: .zero, blur: blur * scale, color: CGColor(gray: 1, alpha: 0.85))
+            bitmap.setShadow(offset: .zero, blur: blur * glowScale, color: CGColor(gray: 1, alpha: 0.85))
             bitmap.draw(tile.image, in: drawRect)
-            bitmap.setShadow(offset: .zero, blur: blur * 0.42 * scale, color: CGColor(gray: 1, alpha: 0.90))
+            bitmap.setShadow(offset: .zero, blur: blur * 0.42 * glowScale, color: CGColor(gray: 1, alpha: 0.90))
             bitmap.draw(tile.image, in: drawRect)
             guard let image = bitmap.makeImage() else { return nil }
-            let inset = pad / scale
+            let inset = pad / glowScale
             value = Glow(image: image, rect: tile.rect.insetBy(dx: -inset, dy: -inset))
             return value
         }
@@ -189,37 +194,6 @@ struct KaraokeGlyphRenderer {
                           dy: -(size * 0.56 + tile.rect.height * 0.06 + 4))
     }
 
-    private static func glowPadding(for size: CGFloat) -> CGFloat {
-        floor(size * 0.28 + 2)
-    }
-
-    /// Pre-bakes the soft white Gaussian glow halo once at 1x point resolution so
-    /// 60 fps display-link redraws only alpha-blend a tiny cached bitmap instead
-    /// of running a 26 px software `CGContext.setShadow` convolution every frame.
-    private static func makeGlowImage(for tile: Tile, size: CGFloat) -> CGImage? {
-        let pad = glowPadding(for: size)
-        let width = Int(ceil(tile.rect.width + pad * 2))
-        let height = Int(ceil(tile.rect.height + pad * 2))
-        guard width > 0, height > 0, width < 2048, height < 2048,
-              let glowContext = CGContext(
-                  data: nil, width: width, height: height,
-                  bitsPerComponent: 8, bytesPerRow: 0,
-                  space: CGColorSpaceCreateDeviceRGB(),
-                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else { return nil }
-        let shift = CGFloat(width) + size + 16
-        glowContext.setShadow(
-            offset: CGSize(width: -shift, height: 0),
-            blur: size * 0.24,
-            color: CGColor(red: 1, green: 1, blue: 1, alpha: 1)
-        )
-        glowContext.draw(
-            tile.image,
-            in: CGRect(x: pad + shift, y: pad, width: tile.rect.width, height: tile.rect.height)
-        )
-        return glowContext.makeImage()
-    }
-
     mutating func draw(in bounds: CGRect, context: CGContext, at time: TimeInterval, scale tileScale: CGFloat = 2) {
         guard let attributed, bounds.width > 0, bounds.height > 0 else { return }
         if cachedBounds != bounds || cachedScale != tileScale {
@@ -236,7 +210,6 @@ struct KaraokeGlyphRenderer {
         let reduced = Platform.isReduceMotionEnabled
         evaluateStates(at: time, reduced: reduced)
         let clip = context.boundingBoxOfClipPath
-        let pad = Self.glowPadding(for: size)
         for index in tiles.indices where paintedRect(tiles[index]).intersects(clip) {
             let state = cachedStates[index]
             let tileRect = tiles[index].rect
@@ -278,8 +251,11 @@ struct KaraokeGlyphRenderer {
                     context.setAlpha(1)
                     context.draw(tile.image, in: rect)
                     context.setBlendMode(.destinationIn)
-                    let feather = min(rect.width * 0.55, size * 0.30)
-                    let front = rect.minX - feather + (rect.width + 2 * feather) * state.reveal
+                    let tile = tiles[index]
+                    let wipeMinX = rect.minX + tile.padLeft
+                    let wipeWidth = max(1, rect.width - tile.padLeft - tile.padRight)
+                    let feather = min(wipeWidth * 0.55, size * 0.30)
+                    let front = wipeMinX - feather + (wipeWidth + 2 * feather) * state.reveal
                     context.drawLinearGradient(Self.wipeGradient,
                         start: CGPoint(x: front - feather, y: 0), end: CGPoint(x: front + feather, y: 0),
                         options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
@@ -299,17 +275,10 @@ struct KaraokeGlyphRenderer {
         let fitted = RubyAttributedString.fittedSize(string, width: bounds.width)
         let height = max(bounds.height, ceil(fitted.height))
         let width = bounds.width
-        guard width.isFinite, height.isFinite, width < 8192, height < 16384,
-              let bitmap = CGContext(data: nil, width: Int(ceil(width * scale)), height: Int(ceil(height * scale)),
-                bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return [] }
-        bitmap.scaleBy(x: scale, y: scale)
-        bitmap.textMatrix = .identity
+        guard width.isFinite, height.isFinite, width < 8192, height < 16384 else { return [] }
         let framesetter = CTFramesetterCreateWithAttributedString(string)
         let frame = CTFramesetterCreateFrame(framesetter, CFRangeMake(0, 0),
             CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil), nil)
-        CTFrameDraw(frame, bitmap)
-        guard let image = bitmap.makeImage() else { return [] }
         let lines = CTFrameGetLines(frame) as! [CTLine]
         var origins = [CGPoint](repeating: .zero, count: lines.count)
         CTFrameGetLineOrigins(frame, CFRangeMake(0, 0), &origins)
@@ -320,6 +289,10 @@ struct KaraokeGlyphRenderer {
             characterRanges.append(NSRange(location: offset, length: length))
             offset += length
         }
+        // Extra horizontal bleed per isolated glyph bitmap so overhanging strokes
+        // (e.g. "AW", "WA", "AY", italic letters) are never clipped or sliced into neighbours.
+        let glyphPad = ceil(size * 0.28)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
         var result: [Tile] = []
         var top = height
         for (index, line) in lines.enumerated() {
@@ -327,26 +300,78 @@ struct KaraokeGlyphRenderer {
             var descent: CGFloat = 0
             CTLineGetTypographicBounds(line, nil, &descent, nil)
             let bottom = index == lines.count - 1 ? 0 : max(0, origin.y - descent - 1)
+            let tileHeight = top - bottom
             let lineRange = CTLineGetStringRange(line)
             let nsLine = NSRange(location: lineRange.location, length: lineRange.length)
+            let runs = (CTLineGetGlyphRuns(line) as? [CTRun]) ?? []
+            let runEntries: [(run: CFRange, ctRun: CTRun, indices: [CFIndex])] = runs.map { run in
+                let count = CTRunGetGlyphCount(run)
+                var glyphIndices = [CFIndex](repeating: 0, count: count)
+                CTRunGetStringIndices(run, CFRangeMake(0, 0), &glyphIndices)
+                return (CTRunGetStringRange(run), run, glyphIndices)
+            }
             for range in ranges {
                 let intersection = NSIntersectionRange(range, nsLine)
                 guard intersection.length > 0,
                       !(string.string as NSString).substring(with: intersection).allSatisfy(\.isWhitespace) else { continue }
                 let first = CTLineGetOffsetForStringIndex(line, intersection.location, nil) + origin.x
                 let last = CTLineGetOffsetForStringIndex(line, NSMaxRange(intersection), nil) + origin.x
-                let left = max(0, floor(min(first, last) * scale))
-                let right = min(CGFloat(image.width), ceil(max(first, last) * scale))
-                let crop = CGRect(x: left, y: floor((height - top) * scale),
-                                  width: right - left, height: ceil((top - bottom) * scale))
-                guard crop.width > 0, crop.height > 0, let piece = image.cropping(to: crop) else { continue }
+                let advanceMinX = min(first, last)
+                let advanceMaxX = max(first, last)
+                let tileMinX = floor((advanceMinX - glyphPad) * scale) / scale
+                let tileMaxX = ceil((advanceMaxX + glyphPad) * scale) / scale
+                let tileWidth = tileMaxX - tileMinX
+                let pxW = Int(ceil(tileWidth * scale))
+                let pxH = Int(ceil(tileHeight * scale))
+                guard pxW > 0, pxH > 0, pxW < 8192, pxH < 8192,
+                      let glyphCtx = CGContext(data: nil, width: pxW, height: pxH,
+                                               bitsPerComponent: 8, bytesPerRow: 0,
+                                               space: colorSpace,
+                                               bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { continue }
+                glyphCtx.scaleBy(x: scale, y: scale)
+                glyphCtx.textMatrix = .identity
+                glyphCtx.textPosition = CGPoint(x: origin.x - tileMinX, y: origin.y - bottom)
+                let intStart = intersection.location
+                let intEnd = NSMaxRange(intersection)
+                var drewGlyph = false
+                for entry in runEntries {
+                    let runStart = entry.run.location
+                    let runEnd = runStart + entry.run.length
+                    if runEnd <= intStart || runStart >= intEnd { continue }
+                    let indices = entry.indices
+                    var idx = 0
+                    while idx < indices.count {
+                        let sIdx = indices[idx]
+                        if sIdx >= intStart && sIdx < intEnd {
+                            var runEndIdx = idx + 1
+                            while runEndIdx < indices.count && indices[runEndIdx] >= intStart && indices[runEndIdx] < intEnd {
+                                runEndIdx += 1
+                            }
+                            CTRunDraw(entry.ctRun, glyphCtx, CFRangeMake(idx, runEndIdx - idx))
+                            drewGlyph = true
+                            idx = runEndIdx
+                        } else {
+                            idx += 1
+                        }
+                    }
+                }
+                guard drewGlyph, let piece = glyphCtx.makeImage() else { continue }
                 let indices = characterRanges.indices.filter {
                     NSIntersectionRange(characterRanges[$0], intersection).length > 0
                 }
                 let times = indices.compactMap { $0 < timing.count ? timing[$0] : nil }
+                let padLeft = max(0, advanceMinX - tileMinX)
+                let padRight = max(0, tileMaxX - advanceMaxX)
+                let cropMinY = floor((height - top) * scale)
+                let cropMaxY = cropMinY + CGFloat(pxH)
                 result.append(Tile(image: piece,
-                    rect: CGRect(x: bounds.minX + crop.minX / scale, y: bounds.maxY - crop.maxY / scale,
-                                 width: crop.width / scale, height: crop.height / scale), timings: times))
+                    rect: CGRect(x: bounds.minX + tileMinX,
+                                 y: bounds.maxY - cropMaxY / scale,
+                                 width: tileWidth,
+                                 height: tileHeight),
+                    padLeft: padLeft,
+                    padRight: padRight,
+                    timings: times))
             }
             top = bottom
         }
