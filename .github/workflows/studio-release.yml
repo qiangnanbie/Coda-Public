@@ -47,6 +47,7 @@ jobs:
           ls -lh dist
 
       - name: Upload IPA artifact
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: Coda-iOS-${{ env.VERSION }}
