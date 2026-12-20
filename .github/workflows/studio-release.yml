@@ -11,8 +11,8 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.7"
-  BUILD_NUMBER: "115"
+  VERSION: "0.1.7-my-ui-studio.8"
+  BUILD_NUMBER: "116"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
@@ -62,6 +62,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + 锁屏全屏封面/底栏实时歌词（不含 K 歌）" \
-              --notes "移植 91vrvd/Coda：锁屏全屏封面（3:4 封面视频 + Vision 人脸/主体构图，iOS 26+，设置可开关）、底栏播控实时同步歌词（无开关）、首页专属精选推荐小方块横向模式与长按拖动排序、歌词页小封面切回大封面、待播清单切换播放历史、聚合漫游 2.0、升级与其他应用智能切换播放（微信/QQ 语音不抢麦克风）；已排除 K 歌模式。保留专业音效、融合歌单、自定义源管理及播放页修复。"
+              --title "Coda 0.1.7 my-ui + 缓存转本地/下载管理/歌词修复（不含 K 歌）" \
+              --notes "同步 zhay1/Coda-Public v0.1.702：最近播放支持缓存转本地批量操作（最多 3 首并发）、最近播放/我喜欢的音乐整体下载与移除下载、移除确认统一弹窗；修复逐字歌词英文字母（AW/WA/AY 等）光晕被裁切并优化光晕缓存。保留此前移植的锁屏全屏封面与 Vision 人脸构图、底栏实时同步歌词、专属精选小方块横向模式、播放历史切换、聚合漫游 2.0、智能切换播放音频共存及专业音效/融合歌单/自定义源管理；已排除 K 歌模式。"
           fi
