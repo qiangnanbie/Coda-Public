@@ -9,6 +9,7 @@ struct AggregateHomeView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
+    @Environment(\.openLogin) private var saltLogin
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -69,9 +70,33 @@ struct AggregateHomeView: View {
     }
 
     private var emptyPage: some View {
+        #if os(iOS)
+        VStack(spacing: 12) {
+            Image(systemName: "music.note.list")
+                .font(.system(size: 32, weight: .medium))
+                .foregroundStyle(SaltPalette.accent)
+                .frame(width: 68, height: 68)
+                .background(SaltPalette.accent.opacity(0.10), in: Circle())
+            Text("开启音乐推荐").font(.title2.weight(.semibold))
+            Text("添加音乐账号，查看歌单、专辑和每日推荐。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Button("添加音乐账号") { saltLogin() }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .padding(.top, 6)
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, minHeight: 276)
+        .saltCard()
+        .padding(.horizontal, phoneLayout.contentInset)
+        #else
         Text("无内容")
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, minHeight: 360)
+        #endif
     }
 }
 

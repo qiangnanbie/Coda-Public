@@ -425,8 +425,9 @@ struct SearchView: View {
         .padding(.leading, Theme.Spacing.component)
         .padding(.trailing, searchText.isEmpty ? 16 : 4)
         #if os(iOS)
-        .frame(minHeight: 46)
-        .libraryGlass(in: Capsule())
+        .frame(minHeight: 52)
+        .saltCard()
+        .aboveHorizontalScroller()
         #else
         .frame(minHeight: 48)
         .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))

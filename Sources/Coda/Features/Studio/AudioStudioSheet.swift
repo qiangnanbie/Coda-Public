@@ -18,15 +18,27 @@ struct AudioStudioSheet: View {
     @EnvironmentObject private var player: PlayerService
 
     private var sheetSurface: Color {
+        #if os(iOS)
+        SaltPalette.canvas
+        #else
         colorScheme == .dark ? Color(red: 0.11, green: 0.11, blue: 0.13) : Color(red: 0.96, green: 0.96, blue: 0.98)
+        #endif
     }
 
     private var cardSurface: Color {
+        #if os(iOS)
+        SaltPalette.card
+        #else
         colorScheme == .dark ? Color.white.opacity(0.075) : Color.white
+        #endif
     }
 
     private var cardBorder: Color {
+        #if os(iOS)
+        SaltPalette.stroke
+        #else
         colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.07)
+        #endif
     }
 
     @State private var selectedTab: AudioStudioTab
@@ -833,9 +845,9 @@ struct AudioStudioSheet: View {
         content()
             .padding(Theme.Spacing.component)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(cardSurface, in: RoundedRectangle(cornerRadius: Theme.Radius.large))
+            .background(cardSurface, in: RoundedRectangle(cornerRadius: Theme.Radius.panel))
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.large)
+                RoundedRectangle(cornerRadius: Theme.Radius.panel)
                     .stroke(cardBorder, lineWidth: 0.75)
             )
     }

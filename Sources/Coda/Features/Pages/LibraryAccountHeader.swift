@@ -840,7 +840,8 @@ extension View {
         compatGlass(in: shape)
             .contentShape(Rectangle())
         #else
-        compatGlass(interactive: interactive, in: shape)
+        foregroundStyle(SaltPalette.accent)
+            .background(SaltPalette.accent.opacity(0.09), in: shape)
             .contentShape(shape)
         #endif
     }

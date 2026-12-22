@@ -29,6 +29,8 @@ struct LibraryView: View {
                     } label: {
                         Image(systemName: "gearshape")
                             .foregroundStyle(.primary)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .tint(.primary)
                     .accessibilityLabel("设置")
@@ -81,6 +83,10 @@ struct LibraryView: View {
                 // The section spacing, then the account header's top padding.
                 AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + Theme.Spacing.component)
                 accountHeader
+                    #if os(iOS)
+                    .padding(14)
+                    .saltCard()
+                    #endif
                     .padding(.horizontal, phoneLayout.contentInset)
                     .padding(.top, Theme.Spacing.component)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }

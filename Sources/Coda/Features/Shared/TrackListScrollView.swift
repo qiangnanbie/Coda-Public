@@ -53,7 +53,13 @@ private struct MusicLibraryTrackPanel: ViewModifier {
     func body(content: Content) -> some View {
         content
             .padding(.vertical, enabled ? Theme.Spacing.component : 0)
+            #if os(iOS)
+            .background(enabled ? SaltPalette.card : Color.clear,
+                        in: RoundedRectangle(cornerRadius: SaltPalette.radius, style: .continuous))
+            .padding(.horizontal, enabled ? Theme.Layout.contentInset : Theme.Layout.trackListInset)
+            #else
             .padding(.horizontal, Theme.Layout.trackListInset)
+            #endif
     }
 }
 

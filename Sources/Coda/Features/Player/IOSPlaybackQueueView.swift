@@ -7,7 +7,7 @@ import UIKit
 /// There is no navigation container, sheet chrome, or separate background.
 struct IOSInlinePlaybackQueueView: View {
     private enum QueueTab: String, CaseIterable {
-        case upcoming = "待播清单"
+        case upcoming = "播放队列"
         case history = "播放历史"
     }
 
@@ -267,7 +267,7 @@ private struct InlineQueueTrackRow: View {
             HStack(spacing: Theme.Spacing.control) {
                 CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(144), animated: false)
                     .frame(width: 48, height: 48)
-                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                     Text(track.name)
                         .font(Theme.Typography.body.weight(.medium))

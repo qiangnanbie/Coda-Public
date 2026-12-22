@@ -112,7 +112,7 @@ public enum Platform {
     }
 
     public static var windowBackgroundColor: Color {
-        Color(uiColor: .systemBackground)
+        SaltPalette.canvas
     }
 }
 #endif

@@ -3,9 +3,13 @@ import SwiftUI
 
 /// Design tokens: color, radius, spacing, layout metrics.
 enum Theme {
-    /// NetEase red, tuned slightly warmer for macOS.
-    static let accent = Color(red: 0.925, green: 0.286, blue: 0.286) // #EC4949
-    static let accentDeep = Color(red: 0.788, green: 0.161, blue: 0.161) // #C92929
+    #if os(iOS)
+    static let accent = SaltPalette.accent
+    static let accentDeep = SaltPalette.adaptive(0x0455b2, 0x0067cf)
+    #else
+    static let accent = Color(red: 0.925, green: 0.286, blue: 0.286)
+    static let accentDeep = Color(red: 0.788, green: 0.161, blue: 0.161)
+    #endif
 
     /// Shared translucent surface for the iPad navigation and playback bars.
     static let barMaterial: Material = .regular
@@ -13,32 +17,68 @@ enum Theme {
     enum LikedMusic {
         static func background(_ scheme: ColorScheme) -> Color {
             #if os(iOS)
-            return Color(uiColor: .systemBackground)
+            return SaltPalette.canvas
             #else
             return groupedBackground(scheme)
             #endif
         }
         static func groupedBackground(_ scheme: ColorScheme) -> Color {
+            #if os(iOS)
+            SaltPalette.canvas
+            #else
             scheme == .dark ? Color(white: 0.063) : Color(red: 0.95, green: 0.95, blue: 0.965)
+            #endif
         }
         static func surface(_ scheme: ColorScheme) -> Color {
+            #if os(iOS)
+            SaltPalette.card
+            #else
             scheme == .dark ? Color(red: 0.106, green: 0.106, blue: 0.118) : .white
+            #endif
         }
         static func selection(_ scheme: ColorScheme) -> Color {
+            #if os(iOS)
+            Theme.accent.opacity(0.12)
+            #else
             scheme == .dark ? Color(red: 0.18, green: 0.12, blue: 0.12) : Color(red: 0.99, green: 0.94, blue: 0.94)
+            #endif
         }
         static func accent(_ scheme: ColorScheme) -> Color {
+            #if os(iOS)
+            Theme.accent
+            #else
             scheme == .dark ? Color(red: 1, green: 0.43, blue: 0.38) : Color(red: 0.81, green: 0.19, blue: 0.16)
+            #endif
         }
         static let cover = Color(red: 0.43, green: 0.43, blue: 0.45)
     }
 
+    #if os(iOS)
+    static let accentGradient = LinearGradient(colors: [accent, accentDeep], startPoint: .topLeading, endPoint: .bottomTrailing)
+    #else
     static let accentGradient = LinearGradient(
         colors: [Color(red: 0.973, green: 0.357, blue: 0.357), accentDeep],
         startPoint: .topLeading, endPoint: .bottomTrailing
     )
 
+    #endif
+
     enum Radius {
+        #if os(iOS)
+        static let badge: CGFloat = 6
+        static let small: CGFloat = 10
+        static let standard: CGFloat = 12
+        static let large: CGFloat = 16
+        static let cover = SaltPalette.radius
+        /// Tighter cover radius for 3-column library grids on iOS.
+        static let compactCover: CGFloat = 20
+        /// Cover radius for 2.5-card horizontal library shelves on compact iOS.
+        static let shelfCover: CGFloat = 26
+        /// Tall featured / radar cards on the home top row.
+        static let featured: CGFloat = 26
+        static let artist: CGFloat = 16
+        static let panel = SaltPalette.radius
+        #else
         static let badge: CGFloat = 4
         static let small: CGFloat = 6
         static let standard: CGFloat = 8
@@ -54,6 +94,7 @@ enum Theme {
         /// Small square artist portraits (shelves, grids, report tiles).
         static let artist: CGFloat = 12
         static let panel: CGFloat = 20
+        #endif
     }
 
     /// Shared spacing rhythm. Safe-area clearance and optical corrections live
@@ -66,25 +107,25 @@ enum Theme {
         static let component: CGFloat = 16
         /// Space within a composed component, independent of page section rhythm.
         static let group: CGFloat = 24
-        static let phonePage: CGFloat = 20
+        static let phonePage: CGFloat = 16
         static let page: CGFloat = 24
         static let section: CGFloat = 20
         static let largeSection: CGFloat = 24
-        static let discoverySection: CGFloat = 32
+        static let discoverySection: CGFloat = 24
     }
 
     /// iOS follows Dynamic Type; desktop keeps a denser reading rhythm.
     /// Symbol sizes and lyric typography are intentionally separate roles.
     enum Typography {
         #if os(iOS)
-        static let pageTitle: Font = .largeTitle.bold()
-        static let sectionTitle: Font = .title2.weight(.semibold)
+        static let pageTitle: Font = .title.weight(.semibold)
+        static let sectionTitle: Font = .headline.weight(.semibold)
         static let detailTitle: Font = .title2.bold()
         static let cardTitle: Font = .headline
         static let coverCardTitle: Font = .subheadline.weight(.medium)
-        static let body: Font = .body
-        static let trackTitle: Font = .body.weight(.medium)
-        static let secondary: Font = .subheadline
+        static let body: Font = .callout
+        static let trackTitle: Font = .callout.weight(.medium)
+        static let secondary: Font = .footnote
         static let caption: Font = .footnote
         static let badge: Font = .caption2.weight(.medium)
         #else

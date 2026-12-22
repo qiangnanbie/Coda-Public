@@ -1,0 +1,68 @@
+name: SaltUI my-ui studio.8 keep-tabbar build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['build/saltui-studio8-myui-keepbar']
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build unsigned IPA
+        run: |
+          set -o pipefail
+          export DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-dd" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            MARKETING_VERSION="0.1.7" CURRENT_PROJECT_VERSION="117" \
+            build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
+          APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
+          test -d "$APP"
+          lipo "$APP/CodaIOS" -verify_arch arm64
+          python3 - "$APP" <<'PY'
+          import plistlib, pathlib, sys
+          app = pathlib.Path(sys.argv[1])
+          info = plistlib.loads((app / 'Info.plist').read_bytes())
+          assert info['CFBundleIdentifier'] == 'wow.caicai.coda', info.get('CFBundleIdentifier')
+          assert info['CFBundleDisplayName'] == 'Coda', info.get('CFBundleDisplayName')
+          data = (app / 'CodaIOS').read_bytes()
+          assert b'saltLyricPreview' in data, 'SaltUI lyric preview missing'
+          print('Verified', info['CFBundleDisplayName'], info['CFBundleShortVersionString'], info.get('CFBundleVersion'))
+          PY
+          mkdir -p "$RUNNER_TEMP/payload/Payload" dist
+          cp -R "$APP" "$RUNNER_TEMP/payload/Payload/"
+          (cd "$RUNNER_TEMP/payload" && zip -qry "$GITHUB_WORKSPACE/dist/Coda-iOS-0.1.7-my-ui-studio.8-saltui-keepbar.ipa" Payload)
+          ls -lh dist
+          unzip -tq dist/*.ipa
+          shasum -a 256 dist/*.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Coda-SaltUI-myui-keep-tabbar-studio8
+          path: dist/*.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+  sim:
+    runs-on: macos-15-intel
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - name: Simulator UI check
+        run: bash sim-saltui-check.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sim-saltui-myui-keep-tabbar-shots
+          path: shots/
+          if-no-files-found: error

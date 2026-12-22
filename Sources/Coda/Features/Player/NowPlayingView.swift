@@ -55,7 +55,7 @@ struct NowPlayingView: View {
     @ScaledMetric(relativeTo: .title3) private var iPadMetadataHeight: CGFloat = 56
     #if os(iOS)
     // Restore the last explicit lyric/artwork choice across presentations and launches.
-    @AppStorage("player.singleColumnLyricsVisible") private var showsSingleColumnLyrics = true
+    @AppStorage("player.singleColumnLyricsVisible") private var showsSingleColumnLyrics = false
     @State private var loadedArtwork = CachedImageState()
     @State private var loadedArtworkColors: ArtworkColors = .fallback
     @StateObject private var motionCover = MotionCoverModel()
@@ -318,14 +318,14 @@ struct NowPlayingView: View {
         init(width: CGFloat) { scale = min(1.15, max(0.95, width / 356)) }
         init(scale: CGFloat) { self.scale = scale }
         var progressHeight: CGFloat { 52 * scale }
-        var progressGap: CGFloat { 24 * scale }
+        var progressGap: CGFloat { 16 * scale }
         var transportHeight: CGFloat { 82 * scale }
-        var transportGap: CGFloat { 36 * scale }
+        var transportGap: CGFloat { 24 * scale }
         var volumeHeight: CGFloat { 32 * scale }
         var utilityGap: CGFloat { 4 * scale }
         var utilityHeight: CGFloat { 50 * scale }
         var trackHeight: CGFloat { 7 * scale }
-        var totalHeight: CGFloat { 280 * scale }
+        var totalHeight: CGFloat { 260 * scale }
     }
 
     private func playbackControls<Utility: View>(width: CGFloat, animated: Bool = false,
@@ -505,7 +505,7 @@ struct NowPlayingView: View {
 
     private func portraitLayoutContent(size: CGSize) -> some View {
         let isNarrow = size.width < 600
-        let inset: CGFloat = isNarrow ? 24 : min(72, size.width * 0.06)
+        let inset: CGFloat = isNarrow ? 20 : min(72, size.width * 0.06)
         let width = max(0, min(size.width - inset * 2, 960))
         // The header and panels share the progress bar's width, as on Mac.
         let contentWidth = portraitControlsWidth(availableWidth: width)
@@ -526,11 +526,15 @@ struct NowPlayingView: View {
         let controlsHeight = metrics.progressHeight + metrics.progressGap
             + metrics.transportHeight + metrics.transportGap
             + metrics.volumeHeight + metrics.utilityGap + metrics.utilityHeight
-        let artworkAreaHeight = max(0, availableHeight - controlsHeight - iPadMetadataHeight - 32)
+        let freeHeight = availableHeight - controlsHeight - iPadMetadataHeight
+        let previewHeight: CGFloat = freeHeight >= 240 ? 60 : 0
+        let artworkAreaHeight = max(0, freeHeight - previewHeight - 20)
         let expandedCoverSize = max(0, min(width, artworkAreaHeight))
+        // SaltUI order: metadata first, then the cover, then the lyric preview.
+        let artworkTop = iPadMetadataHeight + 10
         let expandedArtworkFrame = CGRect(
             x: (width - expandedCoverSize) / 2,
-            y: (artworkAreaHeight - expandedCoverSize) / 2,
+            y: artworkTop + (artworkAreaHeight - expandedCoverSize) / 2,
             width: expandedCoverSize,
             height: expandedCoverSize
         )
@@ -653,14 +657,14 @@ struct NowPlayingView: View {
         .accessibilityIdentifier("portraitNowPlaying")
     }
 
-    /// Artwork occupies the space above metadata and the same playback controls.
+    /// Metadata sits above the artwork; the lyric preview sits under it.
     /// Its size is computed deterministically from the container size so no
     /// hidden duplicate view tree or PreferenceKey loop is needed.
     private func portraitArtworkContent(width: CGFloat, availableHeight: CGFloat, controlsHeight: CGFloat, coverSize: CGFloat) -> some View {
         let controlsWidth = portraitControlsWidth(availableWidth: width)
+        let freeHeight = availableHeight - controlsHeight - iPadMetadataHeight
+        let previewHeight: CGFloat = freeHeight >= 240 ? 60 : 0
         return VStack(spacing: 0) {
-            portraitArtworkLink(size: coverSize, expanded: true)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
             NowPlayingTrackInfoRow(
                 onOpenDestination: openTrackDestination,
                 largeMetadata: true,
@@ -673,8 +677,23 @@ struct NowPlayingView: View {
             .frame(width: controlsWidth, alignment: .leading)
             .frame(minHeight: iPadMetadataHeight)
             .fixedSize(horizontal: false, vertical: true)
-            .padding(.top, 20)
-            .padding(.bottom, 12)
+            .padding(.bottom, 10)
+            portraitArtworkLink(size: coverSize, expanded: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if previewHeight > 0 {
+                Button {
+                    showsSingleColumnLyrics = true
+                    portraitControls.registerActivity()
+                } label: {
+                    SaltLyricPreview()
+                        .frame(width: controlsWidth, height: previewHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint("打开完整歌词")
+                .accessibilityIdentifier("saltLyricPreview")
+            }
+            Color.clear.frame(height: 10)
             Color.clear.frame(height: controlsHeight)
                 .accessibilityHidden(true)
         }
@@ -688,7 +707,7 @@ struct NowPlayingView: View {
         if expandedFrame.width > 0 {
             let miniSize = Self.portraitMiniArtworkSize
             let frame = expanded ? expandedFrame : CGRect(x: headerLeading, y: 0, width: miniSize, height: miniSize)
-            let pausedInset = expanded && !player.isPlaying ? frame.width * (1 - 0.74) / 2 : 0
+            let pausedInset = expanded && !player.isPlaying ? frame.width * 0.04 : 0
             let displayedFrame = frame.insetBy(dx: pausedInset, dy: pausedInset)
             let motionReady = motionCover.isReady(for: player.currentTrack)
             NowPlayingPortraitArtwork(image: artworkImage, isArtworkPage: expanded, isPlaying: player.isPlaying)
@@ -717,7 +736,7 @@ struct NowPlayingView: View {
             } label: {
                 Color.clear
                     .frame(width: size, height: size)
-                    .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             }
             .buttonStyle(.plain)
             .noFocusRing()
@@ -729,7 +748,7 @@ struct NowPlayingView: View {
             } label: {
                 Color.clear
                     .frame(width: size, height: size)
-                    .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: SaltPalette.radius, style: .continuous))
             }
             .buttonStyle(.plain)
             .noFocusRing()
@@ -2531,5 +2550,46 @@ private struct DesktopPlayerHandle: View {
         .environmentObject(NowPlayingArtworkStore())
         .tint(Theme.accent)
     #endif
+}
+#endif
+
+#if os(iOS)
+/// Subscribe to playback ticks here only, keeping the cover and controls stable.
+private struct SaltLyricPreview: View {
+    @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var clock = PlayerService.shared.clock
+
+    var body: some View {
+        let pair = currentPair
+        VStack(spacing: 4) {
+            Text(verbatim: pair.0)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(.white)
+            if !pair.1.isEmpty {
+                Text(verbatim: pair.1)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.7))
+            }
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.8)
+        .shadow(color: .black.opacity(0.25), radius: 3, y: 1)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var currentPair: (String, String) {
+        guard let lyrics = player.lyrics else {
+            return (player.lyricsLoadFailed ? "歌词加载失败" : "正在加载歌词…", "")
+        }
+        guard !lyrics.lines.isEmpty else {
+            return (lyrics.isInstrumental ? "纯音乐" : "暂无歌词", "")
+        }
+        let time = clock.progress + player.lyricsTimeOffset
+        let index = min(lyrics.lines.count - 1, max(0, lyrics.activeIndex(at: time) ?? 0))
+        let current = lyrics.lines[index]
+        let next = lyrics.lines.dropFirst(index + 1).first { !$0.text.isEmpty }?.text ?? ""
+        if current.text.isEmpty { return (next, "") }
+        return (current.text, next)
+    }
 }
 #endif
