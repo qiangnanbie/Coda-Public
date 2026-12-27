@@ -24,7 +24,7 @@ struct RecentCollectionItem: Identifiable, Codable, Hashable {
         switch kind {
         case .playlist: return .playlist(itemID)
         case .album: return .album(itemID)
-        case .likedSongs: return .likedSongs
+        case .likedSongs: return .sidebar(.likedSongs)
         }
     }
     var kindLabel: String {
