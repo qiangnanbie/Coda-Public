@@ -18,6 +18,7 @@ struct ArtistDetailView: View {
     @State private var authentication: String?
     #if os(iOS)
     @State private var motionCoverURL: URL?
+    @State private var artistLogoURL: URL?
     @ObservedObject private var settings = SettingsManager.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #endif
@@ -33,8 +34,18 @@ struct ArtistDetailView: View {
     var phoneLayout = PhonePageLayout()
     private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     #if os(iOS)
+    @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    #endif
+    private var usesFullBleedHero: Bool {
+        #if os(iOS)
+        usesPhoneHeader && !phoneLandscapeChrome
+        #else
+        usesPhoneHeader
+        #endif
+    }
+    #if os(iOS)
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && usesPhoneHeader && settings.motionCoverEnabled && !reduceMotion
+        UIDevice.current.userInterfaceIdiom == .phone && usesFullBleedHero && settings.motionCoverEnabled && !reduceMotion
     }
     #endif
 
@@ -53,7 +64,7 @@ struct ArtistDetailView: View {
                             openDestination(.artistSection(artistID, .songs))
                         })
                         .padding(.horizontal, layout.contentInset)
-                        .padding(.top, usesPhoneHeader ? 0 : Theme.Spacing.small)
+                        .padding(.top, usesFullBleedHero ? 0 : Theme.Spacing.small)
                         hotSongsShelf
                     }
                     shelves
@@ -65,7 +76,7 @@ struct ArtistDetailView: View {
                     SkeletonView(cornerRadius: 4)
                         .frame(width: 100, height: 22)
                         .padding(.horizontal, layout.contentInset)
-                        .padding(.top, usesPhoneHeader ? 0 : Theme.Spacing.small)
+                        .padding(.top, usesFullBleedHero ? 0 : Theme.Spacing.small)
                         .accessibilityHidden(true)
                     MusicLibraryLoadingView(rowsPerColumn: 7,
                                             scrollsHorizontally: true,
@@ -83,13 +94,21 @@ struct ArtistDetailView: View {
                 }
             }
         }
-        .modifier(DetailArtworkBackground(artworkURL: artist?.picUrl))
         #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.hidesTopScrollEdgeGlass, usesFullBleedHero)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesFullBleedHero)
         #endif
-        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
+        .ignoresSafeArea(edges: usesFullBleedHero ? .top : [])
         .loadingCrossfade(artist == nil && isLoading)
+        #if os(iOS)
+        .musicLibraryArtworkBackground(artist?.picUrl, motionCoverURL: motionCoverEnabled ? motionCoverURL : nil)
+        #else
+        .musicLibraryArtworkBackground(artist?.picUrl)
+        #endif
         .musicLibraryNavigationTitle(artist?.name ?? String(localized: "歌手"), enabled: true)
+        #if os(macOS)
+        .preference(key: AppWindowTitleKey.self, value: artist?.name)
+        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -128,6 +147,20 @@ struct ArtistDetailView: View {
             let url = await MotionCoverStore.shared.video(forArtist: artist.name, aliases: artist.alias)
             guard !Task.isCancelled else { return }
             motionCoverURL = url
+        }
+        .task(id: "logo:\(artistID):\(artist?.name ?? ""):\(usesFullBleedHero)") {
+            guard UIDevice.current.userInterfaceIdiom == .phone, usesFullBleedHero, let artist else {
+                artistLogoURL = nil
+                return
+            }
+            if let cached = MotionCoverStore.shared.cachedLogo(forArtist: artist.name) {
+                artistLogoURL = cached
+                return
+            }
+            artistLogoURL = nil
+            let url = await MotionCoverStore.shared.logo(forArtist: artist.name, aliases: artist.alias)
+            guard !Task.isCancelled else { return }
+            artistLogoURL = url
         }
         #endif
         .safeAreaInset(edge: .top) {
@@ -259,17 +292,26 @@ struct ArtistDetailView: View {
         PlaylistDetailHero(
             artworkURL: artist.picUrl,
             title: artist.name,
-            subtitle: artist.alias.isEmpty ? String(localized: "歌手") : artist.alias.joined(separator: " / "),
+            subtitle: String(localized: "歌手"),
             avatarURL: nil,
             metadataText: catalogText(artist),
-            circularArtwork: true, showsAvatar: false, fullBleedArtwork: true,
+            circularArtwork: true, showsAvatar: false, fullBleedArtwork: usesFullBleedHero,
             motionCoverURL: {
                 #if os(iOS)
                 return motionCoverEnabled ? motionCoverURL : nil
                 #else
                 return nil
                 #endif
-            }()
+            }(),
+            titleLogoURL: {
+                #if os(iOS)
+                return usesFullBleedHero ? artistLogoURL : nil
+                #else
+                return nil
+                #endif
+            }(),
+            showsSubtitle: false,
+            scrollBlurStyle: .artist
         ) {
             detailActions(artist)
         }
@@ -352,7 +394,7 @@ struct ArtistDetailView: View {
     }
 
     private var loadingHeader: some View {
-        MusicLibraryHeaderSkeleton(artistHero: true, fullBleedArtwork: true)
+        MusicLibraryHeaderSkeleton(artistHero: true, fullBleedArtwork: usesFullBleedHero)
     }
 }
 

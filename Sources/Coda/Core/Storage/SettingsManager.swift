@@ -243,11 +243,11 @@ final class SettingsManager: ObservableObject {
         static let autoCheckUpdates = "settings.autoCheckUpdates"
         static let desktopLyrics = "settings.showDesktopLyrics"
         static let automix = "settings.automixEnabled"
-        static let gaplessPlayback = "settings.gaplessPlayback"
-        /// Removed with the old macOS AutoMix stack, deleted at launch.
+        /// Removed settings from older builds, deleted at launch.
         static let legacyAutoMixKeys = [
             "settings.automixTransitions", "settings.automixOrder",
             "settings.loudnessCompensation", "settings.audioCacheLimit",
+            "settings.gaplessPlayback",
         ]
         #if os(iOS)
         static let motionCover = "settings.motionCover"
@@ -261,6 +261,10 @@ final class SettingsManager: ObservableObject {
         static let shakeToRotate = "settings.shakeToRotate"
         #endif
         static let desktopLyricsCentered = "settings.desktopLyricsCentered"
+        static let desktopLyricsLocked = "settings.desktopLyricsLocked"
+        #if os(macOS)
+        static let customDownloadDirectory = "settings.customDownloadDirectory"
+        #endif
         static let wideCoverFlowEnabled = "settings.wideCoverFlowEnabled"
         static let mainWindowAmbientBackground = "settings.showMainWindowAmbientBackground"
         static let mainWindowAmbientBackgroundIntensity = "settings.mainWindowAmbientBackgroundIntensity"
@@ -344,7 +348,11 @@ final class SettingsManager: ObservableObject {
     private var isApplyingLevel = false
 
     var activePlaybackQuality: PlaybackQualityLevel {
+        #if os(macOS)
+        wifiPlaybackQuality
+        #else
         usesCellularQuality ? cellularPlaybackQuality : wifiPlaybackQuality
+        #endif
     }
 
     /// Set once the first network report has arrived; until then the Wi-Fi
@@ -355,6 +363,13 @@ final class SettingsManager: ObservableObject {
     /// playback preference. The first report always applies, since the tier
     /// restored from the last session may belong to the other network.
     func updateNetwork(metered: Bool) {
+        #if os(macOS)
+        guard !knowsNetwork || usesCellularQuality else { return }
+        knowsNetwork = true
+        usesCellularQuality = false
+        applyActiveLevel()
+        RunLog.info(.settings, "当前网络：桌面端默认，期望音质 \(activePlaybackQuality.title)")
+        #else
         guard !knowsNetwork || metered != usesCellularQuality else { return }
         let previous = activePlaybackQuality
         knowsNetwork = true
@@ -363,6 +378,7 @@ final class SettingsManager: ObservableObject {
         let level = activePlaybackQuality
         RunLog.info(.settings, "当前网络：\(metered ? "蜂窝/计费网络" : "Wi-Fi/常规网络")，期望音质 \(level.title)")
         if level != previous { networkQualityChanged.send(level) }
+        #endif
     }
 
     /// The expected tier changed because the device moved to another kind of
@@ -386,16 +402,21 @@ final class SettingsManager: ObservableObject {
         let level = PlaybackQualityLevel(quality: audioQuality, alwaysHighest: alwaysHighestAudioQuality)
         isApplyingLevel = true
         defer { isApplyingLevel = false }
+        #if os(macOS)
+        if wifiPlaybackQuality != level {
+            wifiPlaybackQuality = level
+        }
+        #else
         if usesCellularQuality {
             if cellularPlaybackQuality != level { cellularPlaybackQuality = level }
         } else if wifiPlaybackQuality != level {
             wifiPlaybackQuality = level
         }
+        #endif
     }
 
     var preferredPlaybackQuality: AudioQuality {
-        let level = usesCellularQuality ? cellularPlaybackQuality : wifiPlaybackQuality
-        return level.quality ?? .jymaster
+        activePlaybackQuality.quality ?? .jymaster
     }
 
     /// Kept per device: what fits one device's storage may not fit another's.
@@ -441,7 +462,11 @@ final class SettingsManager: ObservableObject {
     }
 
     func preferredPrefetchCount(expensiveNetwork: Bool) -> Int {
+        #if os(macOS)
+        wifiPrefetchCount
+        #else
         expensiveNetwork ? cellularPrefetchCount : wifiPrefetchCount
+        #endif
     }
 
     /// Size the song cache from the device's free space instead of
@@ -511,26 +536,12 @@ final class SettingsManager: ObservableObject {
 
     /// The AutoMix master switch (MeloX AutoMix, both platforms). Opt-in:
     /// AutoMix analyzes the upcoming track's audio, which costs CPU and,
-    /// for streamed tracks, an extra download.
+    /// for streamed tracks, an extra download. When off, playback defaults to
+    /// gapless hand-over.
     @Published var automixEnabled: Bool {
         didSet {
             RunLog.setting("AutoMix", oldValue, automixEnabled)
             UserDefaults.standard.set(automixEnabled, forKey: Keys.automix)
-            if automixEnabled && gaplessPlaybackEnabled {
-                gaplessPlaybackEnabled = false
-            }
-        }
-    }
-
-    /// Preloads the next song onto the standby deck shortly before the current
-    /// track ends for zero-gap playback. Mutually exclusive with AutoMix.
-    @Published var gaplessPlaybackEnabled: Bool {
-        didSet {
-            RunLog.setting("无缝播放", oldValue, gaplessPlaybackEnabled)
-            UserDefaults.standard.set(gaplessPlaybackEnabled, forKey: Keys.gaplessPlayback)
-            if gaplessPlaybackEnabled && automixEnabled {
-                automixEnabled = false
-            }
         }
     }
 
@@ -600,6 +611,25 @@ final class SettingsManager: ObservableObject {
     @Published var desktopLyricsCentered: Bool {
         didSet { RunLog.setting("桌面歌词水平居中", oldValue, desktopLyricsCentered); UserDefaults.standard.set(desktopLyricsCentered, forKey: Keys.desktopLyricsCentered) }
     }
+
+    /// Lock the desktop-lyrics overlay in place and make it completely click-through.
+    @Published var desktopLyricsLocked: Bool {
+        didSet { RunLog.setting("锁定桌面歌词", oldValue, desktopLyricsLocked); UserDefaults.standard.set(desktopLyricsLocked, forKey: Keys.desktopLyricsLocked) }
+    }
+
+    #if os(macOS)
+    /// Optional user-selected download folder on macOS. Nil keeps downloads in the app support store.
+    @Published var customDownloadDirectoryPath: String? {
+        didSet {
+            RunLog.setting("下载目录", oldValue ?? "默认", customDownloadDirectoryPath ?? "默认")
+            if let path = customDownloadDirectoryPath, !path.isEmpty {
+                UserDefaults.standard.set(path, forKey: Keys.customDownloadDirectory)
+            } else {
+                UserDefaults.standard.removeObject(forKey: Keys.customDownloadDirectory)
+            }
+        }
+    }
+    #endif
 
     /// Whether Mac and iPad wide windows present supported library/song pages in Cover Flow.
     /// Defaults to true and persists across launches; iPhone landscape always shows Cover Flow.
@@ -825,9 +855,6 @@ final class SettingsManager: ObservableObject {
         showDesktopLyrics = defaults.object(forKey: Keys.desktopLyrics) as? Bool ?? false
         let storedAutoMix = defaults.object(forKey: Keys.automix) as? Bool ?? false
         automixEnabled = storedAutoMix
-        gaplessPlaybackEnabled = storedAutoMix
-            ? false
-            : (defaults.object(forKey: Keys.gaplessPlayback) as? Bool ?? false)
         Keys.legacyAutoMixKeys.forEach(defaults.removeObject(forKey:))
         #if os(iOS)
         keepNowPlayingAwake = defaults.bool(forKey: Keys.keepNowPlayingAwake)
@@ -846,6 +873,10 @@ final class SettingsManager: ObservableObject {
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
+        desktopLyricsLocked = defaults.object(forKey: Keys.desktopLyricsLocked) as? Bool ?? false
+        #if os(macOS)
+        customDownloadDirectoryPath = defaults.string(forKey: Keys.customDownloadDirectory)
+        #endif
         wideCoverFlowEnabled = defaults.object(forKey: Keys.wideCoverFlowEnabled) as? Bool ?? true
         defaults.set(false, forKey: Keys.mainWindowAmbientBackground)
         let storedAmbientBackgroundIntensity = defaults.object(

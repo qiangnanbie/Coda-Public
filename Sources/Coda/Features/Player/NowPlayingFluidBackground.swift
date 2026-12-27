@@ -515,6 +515,28 @@ actor ArtworkFlowTextureCache {
     static let shared = ArtworkFlowTextureCache()
     private var tasks: [String: Task<MTLTexture?, Never>] = [:]
     private var order: [String] = []
+    #if os(macOS)
+    private nonisolated(unsafe) var memoryPressureSource: DispatchSourceMemoryPressure?
+
+    private init() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .global(qos: .utility)
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            Task { await self.clear() }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+    #endif
+
+    func clear() {
+        for task in tasks.values { task.cancel() }
+        tasks.removeAll()
+        order.removeAll()
+    }
 
     func texture(for image: CGImage, key: String?, renderer: ArtworkFlowRenderer) async -> MTLTexture? {
         let key = key.map { "\($0):\(image.width)x\(image.height)" }
@@ -549,25 +571,100 @@ final class ArtworkFlowFrameProducer: @unchecked Sendable {
         let previous: MTLTexture?
         let uniforms: ArtworkFlowRenderer.Uniforms
 
-        func draw() {
-            guard let drawable = surface.nextDrawable() else { return }
-            renderer.render(target: drawable.texture, current: current, previous: previous,
-                            uniforms: uniforms, drawable: drawable)
+        func draw() -> MTLCommandBuffer? {
+            guard let drawable = surface.nextDrawable() else { return nil }
+            return renderer.render(target: drawable.texture, current: current, previous: previous,
+                                   uniforms: uniforms, drawable: drawable)
         }
+    }
+
+    #if os(iOS)
+    private struct UncheckedCommandBuffer: @unchecked Sendable {
+        let buffer: MTLCommandBuffer
+    }
+    #endif
+
+    private struct State: Sendable {
+        var suspended = false
+        #if os(iOS)
+        var lastCommand: UncheckedCommandBuffer?
+        #endif
     }
 
     private let queue = DispatchQueue(label: "wow.caicai.coda.artwork-flow", qos: .userInitiated,
                                       autoreleaseFrequency: .workItem)
     private let available = DispatchSemaphore(value: 1)
+    private let state = OSAllocatedUnfairLock(initialState: State())
 
     @discardableResult
     func submit(_ frame: @escaping @Sendable () -> Void) -> Bool {
+        submit { () -> MTLCommandBuffer? in
+            frame()
+            return nil
+        }
+    }
+
+    @discardableResult
+    func submit(_ frame: @escaping @Sendable () -> MTLCommandBuffer?) -> Bool {
+        guard !state.withLock({ $0.suspended }) else { return false }
         guard available.wait(timeout: .now()) == .success else { return false }
         queue.async { [self] in
-            defer { available.signal() }
-            frame()
+            #if DEBUG
+            pthread_setname_np("coda.fluid.metal")
+            #endif
+            defer {
+                #if DEBUG
+                pthread_setname_np("")
+                #endif
+                available.signal()
+            }
+            guard !state.withLock({ $0.suspended }) else { return }
+            #if os(iOS)
+            if let command = frame() {
+                let box = UncheckedCommandBuffer(buffer: command)
+                state.withLock { $0.lastCommand = box }
+            }
+            #else
+            _ = frame()
+            #endif
         }
         return true
+    }
+
+    func suspend(waitForInFlight: Bool) {
+        state.withLock { $0.suspended = true }
+        guard waitForInFlight else { return }
+        // Bound the wait on the main thread so a slow compositor `nextDrawable()`
+        // during screen mirroring never triggers a main-thread hang.
+        let drained = DispatchSemaphore(value: 0)
+        queue.async { drained.signal() }
+        let drainedOK = drained.wait(timeout: .now() + .milliseconds(120)) == .success
+        #if os(iOS)
+        let commandBox = state.withLock { state -> UncheckedCommandBuffer? in
+            let cmd = state.lastCommand
+            state.lastCommand = nil
+            return cmd
+        }
+        // Wait for the last submitted GPU command to finish before entering
+        // background so iOS does not abort background Metal work, while keeping
+        // the main-thread wait bounded against AirPlay/mirroring stalls.
+        if drainedOK, let commandBox,
+           commandBox.buffer.status != .completed,
+           commandBox.buffer.status != .error {
+            let gpuDone = DispatchSemaphore(value: 0)
+            DispatchQueue.global(qos: .userInitiated).async {
+                commandBox.buffer.waitUntilCompleted()
+                gpuDone.signal()
+            }
+            _ = gpuDone.wait(timeout: .now() + .milliseconds(150))
+        }
+        #else
+        _ = drainedOK
+        #endif
+    }
+
+    func resume() {
+        state.withLock { $0.suspended = false }
     }
 }
 
@@ -607,6 +704,9 @@ final class FluidBackgroundNativeView: PlatformView {
     private var dark: Float = 0
     private var targetDark: Float = 0
     private var increasedContrast = false
+    #if os(macOS)
+    private var windowObservers: [NSObjectProtocol] = []
+    #endif
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -617,9 +717,9 @@ final class FluidBackgroundNativeView: PlatformView {
         backgroundColor = .black
         isUserInteractionEnabled = false
         layer.addSublayer(fallback)
-        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+        NotificationCenter.default.addObserver(self, selector: #selector(handleWillResignActive),
             name: UIApplication.willResignActiveNotification, object: nil)
-        NotificationCenter.default.addObserver(self, selector: #selector(suspendRendering),
+        NotificationCenter.default.addObserver(self, selector: #selector(handleDidEnterBackground),
             name: UIApplication.didEnterBackgroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(resumeRendering),
             name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -654,6 +754,9 @@ final class FluidBackgroundNativeView: PlatformView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
     deinit {
+        #if os(macOS)
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        #endif
         NotificationCenter.default.removeObserver(self)
         if link != nil { RenderActivity.change("动态背景", from: true, to: false) }
         link?.invalidate()
@@ -663,14 +766,24 @@ final class FluidBackgroundNativeView: PlatformView {
     }
 
     #if os(iOS)
-    @objc private func suspendRendering() {
+    @objc private func handleWillResignActive() {
+        suspendRendering(waitForInFlight: false)
+    }
+
+    @objc private func handleDidEnterBackground() {
+        suspendRendering(waitForInFlight: true)
+    }
+
+    private func suspendRendering(waitForInFlight: Bool = false) {
         link?.invalidate()
         link = nil
         lastTime = nil
         AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
+        producer.suspend(waitForInFlight: waitForInFlight)
     }
 
     @objc private func resumeRendering() {
+        producer.resume()
         lastTime = nil
         updateLink()
         drawFrame()
@@ -725,7 +838,73 @@ final class FluidBackgroundNativeView: PlatformView {
     #if os(macOS)
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func layout() { super.layout(); layoutSurface() }
-    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); updateLink(); drawFrame() }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        windowObservers.removeAll()
+        link?.invalidate()
+        link = nil
+        lastTime = nil
+        if let window {
+            let center = NotificationCenter.default
+            for name in [
+                NSWindow.didChangeScreenNotification,
+                NSWindow.didEnterFullScreenNotification,
+                NSWindow.didExitFullScreenNotification
+            ] {
+                windowObservers.append(center.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.rebindDisplayLink() }
+                })
+            }
+            for name in [
+                NSWindow.didChangeOcclusionStateNotification,
+                NSWindow.didMiniaturizeNotification,
+                NSWindow.didDeminiaturizeNotification
+            ] {
+                windowObservers.append(center.addObserver(
+                    forName: name,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.updateLink()
+                        if self.isWindowVisibleOnScreen {
+                            self.drawFrame()
+                        }
+                    }
+                })
+            }
+            windowObservers.append(center.addObserver(
+                forName: .desktopWindowResizeDidEnd,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.layoutSurface() }
+            })
+        }
+        updateLink()
+        drawFrame()
+    }
+    override func viewDidEndLiveResize() { super.viewDidEndLiveResize(); layoutSurface() }
+
+    private var isWindowVisibleOnScreen: Bool {
+        guard let window else { return false }
+        return window.isVisible && !window.isMiniaturized && window.occlusionState.contains(.visible)
+    }
+
+    private func rebindDisplayLink() {
+        link?.invalidate()
+        link = nil
+        lastTime = nil
+        layoutSurface()
+        updateLink()
+        drawFrame()
+    }
     #else
     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool { false }
     override func layoutSubviews() { super.layoutSubviews(); layoutSurface() }
@@ -751,6 +930,10 @@ final class FluidBackgroundNativeView: PlatformView {
         // window turns, keep the current frame stretched to the new bounds and
         // resize once the rotation ends.
         if CoverRotation.isActive, current != nil, !surface.isHidden { return }
+        #else
+        // Keep the current Metal drawable stretched during live window resize
+        // or titlebar zoom instead of reallocating and blocking on every step.
+        if isInDesktopWindowResize, current != nil, !surface.isHidden { return }
         #endif
         surface.drawableSize = size
         drawFrame()
@@ -762,6 +945,16 @@ final class FluidBackgroundNativeView: PlatformView {
         // SwiftUI scene environment is still catching up with UIKit.
         guard UIApplication.shared.applicationState == .active else {
             suspendRendering()
+            return
+        }
+        #else
+        // Stop Metal display-link ticks and AudioSpectrum FFT whenever this
+        // specific window is occluded (e.g. Space 1 behind full-screen Space 2).
+        guard isWindowVisibleOnScreen else {
+            link?.invalidate()
+            link = nil
+            lastTime = nil
+            AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
             return
         }
         #endif
@@ -781,8 +974,8 @@ final class FluidBackgroundNativeView: PlatformView {
         display.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         #else
         let display = CADisplayLink(target: target, selector: #selector(FluidBackgroundLinkTarget.step(_:)))
+        display.preferredFramesPerSecond = 30
         #endif
-        display.preferredFrameRateRange = CAFrameRateRange(minimum: 24, maximum: 30, preferred: 30)
         display.add(to: .main, forMode: .common)
         link = display
     }
@@ -791,9 +984,13 @@ final class FluidBackgroundNativeView: PlatformView {
         FrameMeter.record("动态背景", link: display)
         let now = CACurrentMediaTime()
         guard let lastTime else { self.lastTime = now; return }
+        #if os(macOS)
         // `CAFrameRateRange` paces the link at ~30 Hz; only guard against
         // higher-rate macOS bursts without dropping slightly early ProMotion ticks.
         guard now - lastTime >= 1.0 / 38 else { return }
+        #else
+        guard now - lastTime >= 1.0 / 32 else { return }
+        #endif
         let delta = min(now - lastTime, 0.1)
         self.lastTime = now
         dark += (targetDark - dark) * Float(1 - exp(-delta / 0.25))
@@ -813,7 +1010,7 @@ final class FluidBackgroundNativeView: PlatformView {
 
     private func drawFrame() {
         #if os(iOS)
-        guard UIApplication.shared.applicationState != .background else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
         #endif
         guard window != nil, let renderer, let surface, let current,
               bounds.width > 0, bounds.height > 0 else { return }
@@ -834,7 +1031,7 @@ final class FluidBackgroundNativeView: PlatformView {
         }
         let frame = ArtworkFlowFrameProducer.Frame(surface: surface, renderer: renderer,
             current: current, previous: previous, uniforms: uniforms)
-        needsFrame = !producer.submit { frame.draw() }
+        needsFrame = !producer.submit { () -> MTLCommandBuffer? in frame.draw() }
         // A paused/reduced-motion cover change still retries if the worker was
         // occupied. No old frame is queued, and a static update cannot be lost.
         if needsFrame { updateLink() }

@@ -33,7 +33,7 @@ struct AggregateHomeView: View {
                     } else {
                         AggregateFeaturedRow(slots: slots, resetKey: providerKey)
                             .equatable()
-                            .pageSection(kind: "home-featured", estimatedHeight: 380)
+                            .pageSection(kind: "home-featured", estimatedHeight: FeaturedCard.height)
                             .pageHeaderTopPadding(8)
                         AggregateRoamingBannerCard()
                             .padding(.horizontal, phoneLayout.contentInset)
@@ -150,6 +150,7 @@ private struct AggregateFeaturedRow: View, Equatable {
                 tallHorizontalRow
             }
         }
+        .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
     }
@@ -902,11 +903,12 @@ private struct AggregateSongsPage: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
+        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .loadingCrossfade(isLoading)
         .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
-        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
+        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
         .musicLibraryNavigationTitle(page.title, enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -926,7 +928,8 @@ private struct AggregateSongsPage: View {
             filter: $filter, searchFocused: $searchFocused,
             searchPlaceholder: String(localized: "在推荐中搜索"),
             fullBleedArtwork: true,
-            showsInlineSearch: false
+            showsInlineSearch: false,
+            scrollBlurStyle: .album
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,

@@ -26,6 +26,7 @@ struct ScenePreservingScrollView<Content: View>: View {
     @Environment(\.sceneScrollStore) private var scrollStore
     @Environment(\.sceneScrollPage) private var scrollPage
     @Environment(\.iPadChrome) private var iPadChrome
+    @Environment(\.delaysTopScrollBlurUntilHeroExits) private var delaysTopScrollBlurUntilHeroExits
 
     private var allowsChromeOverflow: Bool {
         UIDevice.current.userInterfaceIdiom == .pad && !compactWindowLayout
@@ -92,17 +93,21 @@ struct ScenePreservingScrollView<Content: View>: View {
         ScrollView(axes, showsIndicators: showsIndicators) {
             content()
                 #if os(iOS)
+                .environment(\.scrollTopPullDown, isPrimaryContent && axes.contains(.vertical) ? position.pullDown : nil)
                 .background(SceneScrollProbe(position: position,
                     store: axes.contains(.vertical) ? scrollStore : nil, page: scrollPage,
                     isPrimaryContent: isPrimaryContent && axes == .vertical,
-                    allowsChromeOverflow: allowsChromeOverflow))
+                    allowsChromeOverflow: allowsChromeOverflow,
+                    ignoresTopSafeArea: delaysTopScrollBlurUntilHeroExits))
                 #endif
                 .padding(.vertical, verticalClearance)
                 .padding(.leading, leadingChromeOverflow)
         }
-        .padding(.vertical, -verticalClearance)
         #if os(iOS)
+        .modifier(FingerTouchClearancePadding(clearance: verticalClearance))
         .modifier(TopScrollEdgeGlass(enabled: isPrimaryContent && axes.contains(.vertical), scrollPosition: position))
+        #else
+        .padding(.vertical, -verticalClearance)
         #endif
         .padding(.leading, -leadingChromeOverflow)
         // Measured outside the negative padding: only attach when chrome overflow is active.
@@ -169,6 +174,18 @@ private struct HidesTopScrollEdgeGlassKey: EnvironmentKey {
     static let defaultValue = false
 }
 
+private struct DelaysTopScrollBlurUntilHeroExitsKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+struct TopScrollBlurHeroHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
+    }
+}
+
 extension EnvironmentValues {
     /// Suppresses iOS 26's ~110pt system top scroll-edge blur on full-bleed
     /// hero pages, which draw their own narrow status-bar-height top blur.
@@ -176,13 +193,23 @@ extension EnvironmentValues {
         get { self[HidesTopScrollEdgeGlassKey.self] }
         set { self[HidesTopScrollEdgeGlassKey.self] = newValue }
     }
+
+    /// Delays the narrow status-bar blur overlay until the full-bleed hero
+    /// artwork has scrolled past the top edge of the screen.
+    var delaysTopScrollBlurUntilHeroExits: Bool {
+        get { self[DelaysTopScrollBlurUntilHeroExitsKey.self] }
+        set { self[DelaysTopScrollBlurUntilHeroExitsKey.self] = newValue }
+    }
 }
 
 private struct TopScrollEdgeGlass: ViewModifier {
     let enabled: Bool
     let scrollPosition: SceneScrollPosition
     @Environment(\.hidesTopScrollEdgeGlass) private var hidesTopScrollEdgeGlass
+    @Environment(\.delaysTopScrollBlurUntilHeroExits) private var delaysTopScrollBlurUntilHeroExits
     @Environment(\.phoneLandscapeChrome) private var phoneLandscapeChrome
+    @Environment(\.detailPageTint) private var pageTint
+    @State private var heroHeight: CGFloat = 0
 
     private var showsNarrowTopBlur: Bool {
         enabled && hidesTopScrollEdgeGlass && !phoneLandscapeChrome
@@ -191,9 +218,19 @@ private struct TopScrollEdgeGlass: ViewModifier {
     @ViewBuilder
     func body(content: Content) -> some View {
         baseContent(content)
+            .onPreferenceChange(TopScrollBlurHeroHeightKey.self) { height in
+                if abs(heroHeight - height) > 0.5 {
+                    heroHeight = height
+                }
+            }
             .overlay(alignment: .top) {
                 if showsNarrowTopBlur {
-                    StatusBarTopBlurOverlay(scrollPosition: scrollPosition)
+                    StatusBarTopBlurOverlay(
+                        scrollPosition: scrollPosition,
+                        tint: pageTint,
+                        delaysUntilHeroExits: delaysTopScrollBlurUntilHeroExits,
+                        heroHeight: heroHeight
+                    )
                 }
             }
     }
@@ -222,6 +259,9 @@ private struct TopScrollEdgeGlass: ViewModifier {
 /// with multi-band variable blur from 90pt (fully clear) up to 0pt.
 private struct StatusBarTopBlurOverlay: View {
     let scrollPosition: SceneScrollPosition
+    var tint: Color?
+    var delaysUntilHeroExits = false
+    var heroHeight: CGFloat = 0
 
     private var topSafeAreaInset: CGFloat {
         let inset = UIApplication.shared.connectedScenes
@@ -234,8 +274,17 @@ private struct StatusBarTopBlurOverlay: View {
 
     var body: some View {
         let totalHeight = max(90, topSafeAreaInset + 31)
+        let revealOffset: CGFloat = if delaysUntilHeroExits {
+            heroHeight > 0 ? max(0, heroHeight - totalHeight) : .infinity
+        } else {
+            0
+        }
 
-        DynamicLightBlurBar(scrollPosition: scrollPosition)
+        DynamicLightBlurBar(
+            scrollPosition: scrollPosition,
+            tint: tint.map { UIColor($0) },
+            revealOffset: revealOffset
+        )
             .frame(maxWidth: .infinity)
             .frame(height: totalHeight)
             .ignoresSafeArea(edges: .top)
@@ -246,15 +295,21 @@ private struct StatusBarTopBlurOverlay: View {
 
 private struct DynamicLightBlurBar: UIViewRepresentable {
     let scrollPosition: SceneScrollPosition
+    var tint: UIColor?
+    var revealOffset: CGFloat = 0
 
     func makeUIView(context: Context) -> BlurContainerView {
         let view = BlurContainerView()
         view.attach(to: scrollPosition)
+        view.setTint(tint)
+        view.setRevealOffset(revealOffset)
         return view
     }
 
     func updateUIView(_ uiView: BlurContainerView, context: Context) {
         uiView.attach(to: scrollPosition)
+        uiView.setTint(tint)
+        uiView.setRevealOffset(revealOffset)
     }
 
     static func dismantleUIView(_ uiView: BlurContainerView, coordinator: Void) {
@@ -276,8 +331,35 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
         /// blur that ramps smoothly from completely transparent at 75pt to
         /// soft real-time blur at 0pt with no visible seam.
         private var bands: [BlurBand] = []
+        /// Page-color wash over the blur so the status bar matches the page
+        /// background instead of the material's whitish cast.
+        private let tintView = UIView()
+        private let tintMask = CAGradientLayer()
+
+        func setTint(_ color: UIColor?) {
+            tintView.backgroundColor = color?.withAlphaComponent(0.88)
+            tintView.isHidden = color == nil
+            // Tinted pages: plain blur (no white material cast).
+            let style: UIBlurEffect.Style = color == nil ? .systemUltraThinMaterial : .regular
+            if style != blurStyle {
+                blurStyle = style
+                reconfigureBlur()
+            }
+        }
+        private var blurStyle: UIBlurEffect.Style = .systemUltraThinMaterial
         private weak var scrollPosition: SceneScrollPosition?
         private let fadeDistance: CGFloat = 36
+        private var revealOffset: CGFloat = 0
+
+        func setRevealOffset(_ offset: CGFloat) {
+            let changed = revealOffset.isInfinite != offset.isInfinite
+                || (revealOffset.isFinite && offset.isFinite && abs(revealOffset - offset) > 0.5)
+            guard changed else { return }
+            revealOffset = offset
+            if let position = scrollPosition {
+                applyScrollDistance(position.currentTopScrollDistance)
+            }
+        }
 
         private static let bandSpecs: [(heightRatio: CGFloat, intensity: CGFloat)] = [
             (1.00, 0.12),
@@ -314,7 +396,7 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                 mask.colors = Self.smoothstepColors
                 mask.locations = Self.smoothstepLocations
                 effectView.layer.mask = mask
-                addSubview(effectView)
+                insertSubview(effectView, at: 0)
                 return BlurBand(
                     heightRatio: spec.heightRatio,
                     intensity: spec.intensity,
@@ -323,6 +405,15 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                     animator: nil
                 )
             }
+
+            tintMask.startPoint = CGPoint(x: 0.5, y: 0.0)
+            tintMask.endPoint = CGPoint(x: 0.5, y: 1.0)
+            tintMask.colors = Self.smoothstepColors
+            tintMask.locations = Self.smoothstepLocations
+            tintView.layer.mask = tintMask
+            tintView.isUserInteractionEnabled = false
+            tintView.isHidden = true
+            addSubview(tintView)
 
             NotificationCenter.default.addObserver(
                 self,
@@ -387,11 +478,18 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
                 band.effectView.frame = bandFrame
                 band.maskLayer.frame = band.effectView.bounds
             }
+            tintView.frame = bounds
+            tintMask.frame = tintView.bounds
             CATransaction.commit()
         }
 
         private func applyScrollDistance(_ scrolled: CGFloat) {
-            let progress = min(1, max(0, scrolled / fadeDistance))
+            guard revealOffset.isFinite else {
+                alpha = 0
+                isHidden = true
+                return
+            }
+            let progress = min(1, max(0, (scrolled - revealOffset) / fadeDistance))
             alpha = progress
             isHidden = progress <= 0.001
         }
@@ -399,12 +497,13 @@ private struct DynamicLightBlurBar: UIViewRepresentable {
         @objc private func reconfigureBlur() {
             guard window != nil else { return }
             stopAnimators()
+            let style = blurStyle
             for index in bands.indices {
                 let effectView = bands[index].effectView
                 let intensity = bands[index].intensity
                 effectView.effect = nil
                 let next = UIViewPropertyAnimator(duration: 1.0, curve: .linear) { [weak effectView] in
-                    effectView?.effect = UIBlurEffect(style: .systemUltraThinMaterial)
+                    effectView?.effect = UIBlurEffect(style: style)
                 }
                 next.pausesOnCompletion = true
                 next.startAnimation()
@@ -487,6 +586,28 @@ private struct SceneScrollPageKey: EnvironmentKey {
     static let defaultValue: SceneScrollPositionStore.Page? = nil
 }
 
+/// Live pull-down overscroll distance (including active `UIRefreshControl` inset)
+/// from the enclosing vertical `UIScrollView`, kept in its own observable object
+/// so only full-bleed hero artwork re-evaluates during overscroll / refresh.
+final class ScrollTopPullDown: ObservableObject {
+    @Published private(set) var offset: CGFloat = 0
+
+    func update(_ value: CGFloat) {
+        let clamped = max(0, value)
+        if clamped == 0 {
+            guard offset != 0 else { return }
+            offset = 0
+            return
+        }
+        guard abs(clamped - offset) > 0.25 else { return }
+        offset = clamped
+    }
+}
+
+private struct ScrollTopPullDownKey: EnvironmentKey {
+    static let defaultValue: ScrollTopPullDown? = nil
+}
+
 extension EnvironmentValues {
     var sceneScrollStore: SceneScrollPositionStore? {
         get { self[SceneScrollStoreKey.self] }
@@ -497,6 +618,11 @@ extension EnvironmentValues {
         get { self[SceneScrollPageKey.self] }
         set { self[SceneScrollPageKey.self] = newValue }
     }
+
+    var scrollTopPullDown: ScrollTopPullDown? {
+        get { self[ScrollTopPullDownKey.self] }
+        set { self[ScrollTopPullDownKey.self] = newValue }
+    }
 }
 
 private struct SceneScrollProbe: UIViewRepresentable {
@@ -506,9 +632,11 @@ private struct SceneScrollProbe: UIViewRepresentable {
     let isPrimaryContent: Bool
     var searchesDescendants = false
     var allowsChromeOverflow = false
+    var ignoresTopSafeArea = false
 
     func makeUIView(context: Context) -> Probe {
         position?.configure(store: store, page: page)
+        position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
         let probe = Probe()
         probe.isUserInteractionEnabled = false
         probe.position = position
@@ -520,6 +648,7 @@ private struct SceneScrollProbe: UIViewRepresentable {
 
     func updateUIView(_ view: Probe, context: Context) {
         position?.configure(store: store, page: page)
+        position?.setIgnoresTopSafeArea(ignoresTopSafeArea)
         view.isPrimaryContent = isPrimaryContent
         view.searchesDescendants = searchesDescendants
         view.allowsChromeOverflow = allowsChromeOverflow
@@ -736,6 +865,8 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
     private var applying = false
     private var restoreScheduled = false
     private var settleWork: DispatchWorkItem?
+    private var ignoresTopSafeArea = false
+    let pullDown = ScrollTopPullDown()
     var onTopScrollChange: ((CGFloat) -> Void)?
 
     var currentTopScrollDistance: CGFloat {
@@ -769,6 +900,29 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
         if scrollView != nil, !suspended { beginRestoring() }
     }
 
+    func setIgnoresTopSafeArea(_ ignores: Bool) {
+        guard ignoresTopSafeArea != ignores else { return }
+        ignoresTopSafeArea = ignores
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let scroll = self.scrollView else { return }
+            self.updatePullDown(for: scroll)
+        }
+    }
+
+    private func updatePullDown(for scroll: UIScrollView) {
+        let value: CGFloat
+        if ignoresTopSafeArea {
+            value = max(0, -scroll.contentOffset.y)
+        } else {
+            let refreshInset: CGFloat = (scroll.refreshControl?.isRefreshing == true)
+                ? (scroll.refreshControl?.bounds.height ?? 0)
+                : 0
+            let baseTopInset = max(0, scroll.adjustedContentInset.top - refreshInset)
+            value = max(0, -(scroll.contentOffset.y + baseTopInset))
+        }
+        pullDown.update(value)
+    }
+
     func attach(_ scroll: UIScrollView) {
         guard scrollView !== scroll else { return }
         scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(userDidScroll))
@@ -783,6 +937,7 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 guard let self else { return }
                 let scrolled = max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top)
                 self.onTopScrollChange?(scrolled)
+                self.updatePullDown(for: scroll)
                 guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
                 else if !self.suspended && !self.startsAtTop { self.offset = self.recorded(scroll) }
@@ -791,11 +946,17 @@ private final class SceneScrollPosition: NSObject, ObservableObject {
                 if self?.restoring == true { self?.scheduleRestore() }
             },
             scroll.observe(\.bounds, options: [.new]) { [weak self] scroll, _ in
-                guard let self, !self.applying, !self.followInsets(of: scroll) else { return }
+                guard let self else { return }
+                self.updatePullDown(for: scroll)
+                guard !self.applying, !self.followInsets(of: scroll) else { return }
                 if self.restoring { self.scheduleRestore() }
             }
         ]
         onTopScrollChange?(max(0, scroll.contentOffset.y + scroll.adjustedContentInset.top))
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let scroll = self.scrollView else { return }
+            self.updatePullDown(for: scroll)
+        }
         // A replacement scroll view must use the old page position as well.
         if !suspended { beginRestoring() }
     }

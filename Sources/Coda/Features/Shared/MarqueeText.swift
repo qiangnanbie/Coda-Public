@@ -20,6 +20,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     var spacing: CGFloat = 1
     var alignment: HorizontalAlignment = .leading
     var showsSecondary: Bool = true
+    var isActive: Bool = true
     var pauseDuration: Double = 3.0
     var speed: CGFloat = 28
     var gap: CGFloat = 40
@@ -150,7 +151,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
                     }
             }
             .overlay(alignment: frameAlignment) {
-                if overflows && !reduceMotion && containerWidth > 1 && totalCycleDuration > 0 {
+                if isActive && overflows && !reduceMotion && containerWidth > 1 && totalCycleDuration > 0 {
                     let rowHeight = max(measuredSize.height, 16)
                     let spec = MarqueeAnimationSpec(
                         resetKey: resetKey,
@@ -197,7 +198,7 @@ struct SyncedMarqueePair<Primary: View, Secondary: View>: View {
     }
 }
 
-private struct MarqueeAnimationSpec: Equatable {
+struct MarqueeAnimationSpec: Equatable {
     let resetKey: String
     let containerWidth: CGFloat
     let rowHeight: CGFloat
@@ -224,11 +225,19 @@ private struct MarqueeAnimationSpec: Equatable {
     }
 }
 
-private enum MarqueeCoreAnimationBuilder {
+enum MarqueeCoreAnimationBuilder {
     static let scrollKey = "coda.marquee.scroll"
     static let maskKey = "coda.marquee.mask"
 
-    static func apply(spec: MarqueeAnimationSpec, to stripLayer: CALayer, maskLayer: CAGradientLayer) {
+    static func apply(
+        spec: MarqueeAnimationSpec,
+        to stripLayer: CALayer,
+        maskLayer: CAGradientLayer,
+        maxLeadingFade: CGFloat = 0.06,
+        leadingFadeWidth: CGFloat = 10,
+        maxTrailingFade: CGFloat = 0.10,
+        trailingFadeWidth: CGFloat = 16
+    ) {
         guard spec.totalDuration > 0, spec.rowScrollDuration > 0, spec.containerWidth > 1 else {
             stripLayer.removeAnimation(forKey: scrollKey)
             maskLayer.removeAnimation(forKey: maskKey)
@@ -265,13 +274,16 @@ private enum MarqueeCoreAnimationBuilder {
         scroll.beginTime = stripLayer.convertTime(now, from: nil) - elapsed
         stripLayer.add(scroll, forKey: scrollKey)
 
-        let leadingFade = Double(min(0.06, 10 / max(spec.containerWidth, 1)))
-        let trailingStop = Double(max(0.08, 1 - min(0.10, 16 / max(spec.containerWidth, 1))))
+        let leadingFade = Double(min(maxLeadingFade, leadingFadeWidth / max(spec.containerWidth, 1)))
+        let trailingStop = Double(max(0.08, 1 - min(maxTrailingFade, trailingFadeWidth / max(spec.containerWidth, 1))))
         let ramp = min(0.18 / spec.totalDuration, (scrollEnd - pauseEnd) * 0.2)
 
         let restLocations: [NSNumber] = [0, 0, NSNumber(value: trailingStop), 1]
         let activeLocations: [NSNumber] = [0, NSNumber(value: leadingFade), NSNumber(value: trailingStop), 1]
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         maskLayer.locations = restLocations
+        CATransaction.commit()
 
         let maskAnim = CAKeyframeAnimation(keyPath: "locations")
         if waitsAtEnd {
@@ -328,13 +340,18 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> ClipView {
-        ClipView(rootView: AnyView(content.environment(\.colorScheme, colorScheme)))
+        ClipView(
+            rootView: AnyView(content.environment(\.colorScheme, colorScheme)),
+            resetKey: spec.resetKey,
+            colorScheme: colorScheme
+        )
     }
 
     func updateUIView(_ uiView: ClipView, context: Context) {
         uiView.update(
             spec: spec,
-            rootView: AnyView(content.environment(\.colorScheme, colorScheme))
+            colorScheme: colorScheme,
+            rootView: { AnyView(content.environment(\.colorScheme, colorScheme)) }
         )
     }
 
@@ -343,10 +360,14 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
         private let hosting: UIHostingController<AnyView>
         private let maskLayer = CAGradientLayer()
         private var appliedSpec: MarqueeAnimationSpec?
+        private var appliedResetKey: String?
+        private var appliedColorScheme: ColorScheme?
         private var foregroundObserver: NSObjectProtocol?
 
-        init(rootView: AnyView) {
+        init(rootView: AnyView, resetKey: String, colorScheme: ColorScheme) {
             self.hosting = UIHostingController(rootView: rootView)
+            self.appliedResetKey = resetKey
+            self.appliedColorScheme = colorScheme
             super.init(frame: .zero)
             backgroundColor = .clear
             clipsToBounds = true
@@ -418,11 +439,19 @@ private struct MarqueeStripHost<Content: View>: UIViewRepresentable {
             }
         }
 
-        func update(spec: MarqueeAnimationSpec, rootView: AnyView) {
-            hosting.rootView = rootView
+        func update(spec: MarqueeAnimationSpec, colorScheme: ColorScheme, rootView: () -> AnyView) {
+            if appliedResetKey != spec.resetKey || appliedColorScheme != colorScheme {
+                appliedResetKey = spec.resetKey
+                appliedColorScheme = colorScheme
+                hosting.rootView = rootView()
+            }
             let timelineChanged = appliedSpec.map { !$0.matchesTimeline(of: spec) } ?? true
+            let layoutChanged = timelineChanged
+                || (appliedSpec.map { Int($0.rowHeight.rounded()) != Int(spec.rowHeight.rounded()) } ?? true)
             appliedSpec = spec
-            setNeedsLayout()
+            if layoutChanged {
+                setNeedsLayout()
+            }
             if window != nil {
                 ensureAnimationInstalled(force: timelineChanged)
             }
@@ -450,13 +479,18 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> ClipNSView {
-        ClipNSView(rootView: AnyView(content.environment(\.colorScheme, colorScheme)))
+        ClipNSView(
+            rootView: AnyView(content.environment(\.colorScheme, colorScheme)),
+            resetKey: spec.resetKey,
+            colorScheme: colorScheme
+        )
     }
 
     func updateNSView(_ nsView: ClipNSView, context: Context) {
         nsView.update(
             spec: spec,
-            rootView: AnyView(content.environment(\.colorScheme, colorScheme))
+            colorScheme: colorScheme,
+            rootView: { AnyView(content.environment(\.colorScheme, colorScheme)) }
         )
     }
 
@@ -465,11 +499,15 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
         private let hosting: NSHostingView<AnyView>
         private let maskLayer = CAGradientLayer()
         private var appliedSpec: MarqueeAnimationSpec?
+        private var appliedResetKey: String?
+        private var appliedColorScheme: ColorScheme?
 
         override var isFlipped: Bool { true }
 
-        init(rootView: AnyView) {
+        init(rootView: AnyView, resetKey: String, colorScheme: ColorScheme) {
             self.hosting = NSHostingView(rootView: rootView)
+            self.appliedResetKey = resetKey
+            self.appliedColorScheme = colorScheme
             super.init(frame: .zero)
             wantsLayer = true
             layer?.masksToBounds = true
@@ -516,11 +554,19 @@ private struct MarqueeStripHost<Content: View>: NSViewRepresentable {
             }
         }
 
-        func update(spec: MarqueeAnimationSpec, rootView: AnyView) {
-            hosting.rootView = rootView
+        func update(spec: MarqueeAnimationSpec, colorScheme: ColorScheme, rootView: () -> AnyView) {
+            if appliedResetKey != spec.resetKey || appliedColorScheme != colorScheme {
+                appliedResetKey = spec.resetKey
+                appliedColorScheme = colorScheme
+                hosting.rootView = rootView()
+            }
             let timelineChanged = appliedSpec.map { !$0.matchesTimeline(of: spec) } ?? true
+            let layoutChanged = timelineChanged
+                || (appliedSpec.map { Int($0.rowHeight.rounded()) != Int(spec.rowHeight.rounded()) } ?? true)
             appliedSpec = spec
-            needsLayout = true
+            if layoutChanged {
+                needsLayout = true
+            }
             if window != nil {
                 ensureAnimationInstalled(force: timelineChanged)
             }

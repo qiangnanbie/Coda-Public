@@ -319,12 +319,12 @@ struct PlayerSliderRail: View {
             ZStack(alignment: horizontal ? .leading : .bottom) {
                 ZStack(alignment: horizontal ? .leading : .bottom) {
                     trackColor
-                    (bufferedColor ?? fillColor.opacity(0.32))
-                        .frame(width: horizontal ? bufferedLength : thickness,
-                               height: horizontal ? thickness : bufferedLength)
-                        .opacity(showsBuffer ? 1 : 0)
-                        .animation(.linear(duration: 0.16), value: bufferedValue)
-                        .animation(.easeOut(duration: 0.28), value: showsBuffer)
+                    if showsBuffer {
+                        (bufferedColor ?? fillColor.opacity(0.32))
+                            .frame(width: horizontal ? bufferedLength : thickness,
+                                   height: horizontal ? thickness : bufferedLength)
+                            .animation(.linear(duration: 0.16), value: bufferedValue)
+                    }
                     fillColor
                         .frame(width: horizontal ? filledLength : thickness,
                                height: horizontal ? thickness : filledLength)

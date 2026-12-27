@@ -11,8 +11,8 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.8"
-  BUILD_NUMBER: "116"
+  VERSION: "0.1.7-my-ui-studio.9"
+  BUILD_NUMBER: "117"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
@@ -63,6 +63,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + 缓存转本地/下载管理/歌词修复（不含 K 歌）" \
-              --notes "同步 zhay1/Coda-Public v0.1.702：最近播放支持缓存转本地批量操作（最多 3 首并发）、最近播放/我喜欢的音乐整体下载与移除下载、移除确认统一弹窗；修复逐字歌词英文字母（AW/WA/AY 等）光晕被裁切并优化光晕缓存。保留此前移植的锁屏全屏封面与 Vision 人脸构图、底栏实时同步歌词、专属精选小方块横向模式、播放历史切换、聚合漫游 2.0、智能切换播放音频共存及专业音效/融合歌单/自定义源管理；已排除 K 歌模式。"
+              --title "Coda 0.1.7 my-ui + 上游 0.1.703/0.1.704 同步（不含均衡器与 K 歌）" \
+              --notes "同步 zhay1/Coda-Public 0.1.703（不含音效均衡器与 K 歌）与 0.1.704：歌手艺术字 Logo、Siri 快捷指令与后台自动化、控制中心/锁屏歌单推荐卡片、详情页头图动态高斯模糊与滚动动效、逐字歌词性能优化、缓存转存后清理、默认无缝播放、搜索页标题修复、缓存缺失片段补齐；0.1.704 修复 iOS 16 播放无声与横屏 UI 问题。保留专业音效 Studio、融合与聚合漫游 2.0、自定义源管理、锁屏全屏封面、底栏实时歌词、专属精选小方块与智能切换音频共存。"
           fi

@@ -9,6 +9,7 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var onStateChanged: (() -> Void)?
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
+    var onBufferingFinished: (() -> Void)?
     var onFailure: ((Error) -> Void)?
     /// Fired when a single-engine queued gapless entry starts playing seamlessly.
     var onGaplessAdvanced: ((Int) -> Void)?
@@ -43,7 +44,6 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
     var sampleSink: ((AVAudioPCMBuffer) -> Void)?
     /// The three-band EQ AutoMix moves during a hand-over; flat otherwise.
     private let autoMixEqualizer = AutoMixEqualizerProcessor()
-
     private var effectiveTimePitchRate: Float {
         min(max(studioConfig.rate * deckTempoMultiplier, 0.25), 4.0)
     }
@@ -277,9 +277,11 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         currentEntryID = nil
         queuedGapless = nil
         suppressGaplessLoading = false
-        player?.delegate = nil
-        player?.fadeOutAndStop()
+        let oldPlayer = player
         player = nil
+        oldPlayer?.delegate = nil
+        oldPlayer?.frameFiltering.remove(entry: "coda.spectrum")
+        oldPlayer?.fadeOutAndStop()
         initialSeek = nil
         isSeeking = false
         wantsPlayback = false
@@ -409,7 +411,10 @@ final class AudioPlaybackDeck: NSObject, @preconcurrency AudioPlayerDelegate {
         loadContinuation = nil
         onFailure?(error)
     }
-    func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {}
+    func audioPlayerDidFinishBuffering(player: AudioPlayer, with entryId: AudioEntryId) {
+        guard player === self.player, entryId == currentEntryID else { return }
+        onBufferingFinished?()
+    }
     func audioPlayerDidCancel(player: AudioPlayer, queuedItems: [AudioEntryId]) {}
     func audioPlayerDidReadMetadata(player: AudioPlayer, metadata: [String: String]) {}
 }
@@ -451,6 +456,7 @@ final class AutoMixEqualizerProcessor {
     private func ensureEqualizer() -> AVAudioUnitEQ {
         if let equalizer { return equalizer }
         let eq = AVAudioUnitEQ(numberOfBands: 3)
+        eq.auAudioUnit.maximumFramesToRender = maxFramesPerSlice
         for (band, frequency) in zip(eq.bands, [120.0, 1_500, 7_000]) {
             band.filterType = .parametric
             band.frequency = Float(frequency)

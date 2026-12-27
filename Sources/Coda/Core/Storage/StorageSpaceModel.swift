@@ -122,7 +122,9 @@ final class StorageSpaceModel: ObservableObject {
         isLoading = true
         defer { isLoading = false }
         do {
-            let files = try await audio.storageFiles()
+            LocalImportedMusic.shared.restoreCachedIfPresent()
+            let localFiles = LocalImportedMusic.shared.entries.map { AudioStorageFile(url: $0.fileURL) }
+            let files = try await audio.storageFiles() + localFiles
             snapshot = await reader.read(audioFiles: files)
         } catch {
             // Image usage remains useful when the audio index cannot be read.

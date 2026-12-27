@@ -1,3 +1,4 @@
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -228,6 +229,117 @@ struct LegacyTabSurface: ViewModifier {
     }
 }
 
+/// Filters `PlayerService` mutations down to the narrow state the mini player
+/// displays, so unrelated player publishes (lyrics, quality badges, panels)
+/// never re-evaluate `IOSMiniPlayerBar`.
+@MainActor
+private final class MiniPlayerBarState: ObservableObject {
+    struct Snapshot: Equatable {
+        let current: MiniPlayerTrackSnapshot
+        let previous: MiniPlayerTrackSnapshot?
+        let next: MiniPlayerTrackSnapshot?
+        let isFMMode: Bool
+        let hasCurrentTrack: Bool
+        let isPlaying: Bool
+        let isLoading: Bool
+        let accessibilityLabel: String
+        let liveLyric: String?
+    }
+
+    static let shared = MiniPlayerBarState()
+    @Published private(set) var snapshot: Snapshot
+    private var cancellable: AnyCancellable?
+    private var lyricsCancellable: AnyCancellable?
+    private var needsSync = false
+
+    private init() {
+        snapshot = Self.capture(PlayerService.shared)
+        cancellable = PlayerService.shared.objectWillChange.sink { [weak self] _ in
+            guard let self, !self.needsSync else { return }
+            self.needsSync = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.needsSync = false
+                let next = Self.capture(PlayerService.shared)
+                if next != self.snapshot {
+                    self.snapshot = next
+                }
+            }
+        }
+        lyricsCancellable = PlayerService.shared.lyricsCursor.$activeIndex
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    let next = Self.capture(PlayerService.shared)
+                    if next != self.snapshot {
+                        self.snapshot = next
+                    }
+                }
+            }
+    }
+
+    private static func capture(_ player: PlayerService) -> Snapshot {
+        let current = MiniPlayerTrackSnapshot(
+            id: player.currentTrack?.id ?? 0,
+            name: player.currentTrack?.name ?? String(localized: "未在播放"),
+            artistNames: player.currentTrack?.artistNames ?? "Coda",
+            picUrl: player.currentTrack?.album.picUrl
+        )
+        let previous: MiniPlayerTrackSnapshot? = {
+            guard let idx = PlaybackAdvancePlan.previousIndex(
+                queueCount: player.activeQueue.count,
+                currentIndex: player.currentIndex,
+                isFM: player.isFMMode,
+                repeatMode: player.repeatMode
+            ), player.activeQueue.indices.contains(idx) else { return nil }
+            return MiniPlayerTrackSnapshot(track: player.activeQueue[idx])
+        }()
+        let next: MiniPlayerTrackSnapshot? = {
+            if let first = player.playNextList.first {
+                return MiniPlayerTrackSnapshot(track: first)
+            }
+            let nextIndex = player.currentIndex + 1
+            if player.activeQueue.indices.contains(nextIndex) {
+                return MiniPlayerTrackSnapshot(track: player.activeQueue[nextIndex])
+            }
+            if player.isFMMode, let firstFM = player.fmUpcoming.first {
+                return MiniPlayerTrackSnapshot(track: firstFM)
+            }
+            if player.repeatMode == .all, let first = player.activeQueue.first {
+                return MiniPlayerTrackSnapshot(track: first)
+            }
+            return nil
+        }()
+        let title = player.currentTrack?.name ?? String(localized: "正在播放")
+        let accessibilityLabel: String
+        if let artist = player.currentTrack?.artistNames, !artist.isEmpty {
+            accessibilityLabel = "\(title)，\(artist)"
+        } else {
+            accessibilityLabel = title
+        }
+        let liveLyric: String? = {
+            guard player.hasCurrentTrack,
+                  let lines = player.lyrics?.lines,
+                  let index = player.lyricsCursor.activeIndex,
+                  lines.indices.contains(index) else { return nil }
+            let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }()
+        return Snapshot(
+            current: current,
+            previous: previous,
+            next: next,
+            isFMMode: player.isFMMode,
+            hasCurrentTrack: player.hasCurrentTrack,
+            isPlaying: player.isPlaying,
+            isLoading: player.showsPlaybackLoading,
+            accessibilityLabel: accessibilityLabel,
+            liveLyric: liveLyric
+        )
+    }
+}
+
 /// Renders mini-player content inside either a system-owned tab accessory or
 /// the material-backed compatibility overlay used before iOS 26.
 ///
@@ -235,7 +347,7 @@ struct LegacyTabSurface: ViewModifier {
 /// tab view owns their Liquid Glass surface and adding another material creates
 /// a visibly nested card.
 struct IOSMiniPlayerBar: View {
-    enum Presentation {
+    enum Presentation: Equatable {
         case bottomAccessory
         case inlineAccessory
         case legacyOverlay
@@ -245,9 +357,8 @@ struct IOSMiniPlayerBar: View {
         var drawsBackground: Bool { self == .legacyOverlay || self == .compactOverlay }
     }
 
-    @EnvironmentObject private var player: PlayerService
-    /// Drives the live synced lyric line shown in the mini-player subtitle.
-    @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
+    @ObservedObject private var state = MiniPlayerBarState.shared
+    private let player = PlayerService.shared
     let presentation: Presentation
     /// Marks the bar as the Now Playing zoom source (bars that draw their own glass).
     var transitionNamespace: Namespace.ID? = nil
@@ -265,118 +376,41 @@ struct IOSMiniPlayerBar: View {
             // The zoom source wraps the glass, so the surface travels with the content. Keep
             // this out of a GlassEffectContainer: that lifts the glass into the container's
             // own views, and the zoom then flies a bare bar on an opaque white backing.
-            content
+            equatableContent
                 .blocksTouchPassThrough(in: Capsule())
                 .modifier(FloatingGlassSurface(shape: Capsule(), interactive: true, isZoomSource: transitionNamespace != nil))
                 .modifier(MiniPlayerZoomSource(namespace: transitionNamespace))
         } else {
-            content
+            equatableContent
         }
     }
 
-    /// Current synced lyric line for the mini-player subtitle (nil falls back to the artist).
-    private var liveLyricLine: String? {
-        guard player.hasCurrentTrack,
-              let lines = player.lyrics?.lines,
-              let index = lyricsCursor.activeIndex,
-              lines.indices.contains(index) else { return nil }
-        let text = lines[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
-    }
-
-    // Cover, type, control sizes and spacing: expanded keeps MeloX's iOS bar;
-    // collapsed inline (`⭕️播放栏⭕️`) mirrors Apple Music's full-height inline pill.
-    private var content: some View {
-        HStack(spacing: presentation.isInline ? 8 : 6) {
-            MiniPlayerSwipeCarousel(
-                current: currentTrackSnapshot,
-                previous: presentation.isInline ? previousTrackSnapshot : nil,
-                next: presentation.isInline ? nextTrackSnapshot : nil,
-                isInline: presentation.isInline,
-                isFMMode: player.isFMMode,
-                hasCurrentTrack: player.hasCurrentTrack,
-                artworkSize: artworkSize,
-                liveLyric: liveLyricLine,
-                accessibilityLabel: nowPlayingAccessibilityLabel,
-                onTap: showNowPlaying,
-                onNext: player.next,
-                onPrevious: player.previous,
-                onSwipeUp: showNowPlaying
-            )
-
-            if !presentation.isInline {
-                PlayerTransportButton(icon: "backward.fill", label: "上一首", size: controlIconSize,
-                                      width: controlSize, tint: ink ?? PlayerControlAppearance.barTint, height: controlSize, disabled: player.isFMMode,
-                                      action: player.previous)
-                    .transition(.identity)
-            }
-
-            PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
-                                  size: controlIconSize, width: controlSize, tint: ink ?? PlayerControlAppearance.barTint,
-                                  height: controlSize, action: player.togglePlayPause)
-
-            if !presentation.isInline {
-                PlayerTransportButton(icon: "forward.fill", label: "下一首", size: controlIconSize,
-                                      width: controlSize, tint: ink ?? PlayerControlAppearance.barTint, height: controlSize, action: player.next)
-                    .transition(presentation.drawsBackground ? .identity : .opacity)
-            }
-        }
-        .padding(.leading, presentation.isInline ? 15 : 16)
-        .padding(.trailing, presentation.isInline ? 10 : 20)
-        .padding(.vertical, presentation.isInline ? 5 : 6)
-        .frame(maxWidth: .infinity, maxHeight: presentation.drawsBackground ? .infinity : nil)
-        .animation(nil, value: presentation.isInline)
-    }
-
-    private var currentTrackSnapshot: MiniPlayerTrackSnapshot {
-        MiniPlayerTrackSnapshot(
-            id: player.currentTrack?.id ?? 0,
-            name: player.currentTrack?.name ?? String(localized: "未在播放"),
-            artistNames: player.currentTrack?.artistNames ?? "Coda",
-            picUrl: player.currentTrack?.album.picUrl
+    /// Equatable boundary shields the mini player and UIKit carousel from
+    /// redundant view diffing when presentation or ink is unchanged.
+    private var equatableContent: some View {
+        let s = state.snapshot
+        return MiniPlayerBarContent(
+            snapshot: MiniPlayerBarSnapshot(
+                playerID: ObjectIdentifier(player),
+                presentation: presentation,
+                current: s.current,
+                previous: presentation.isInline ? s.previous : nil,
+                next: presentation.isInline ? s.next : nil,
+                isFMMode: s.isFMMode,
+                hasCurrentTrack: s.hasCurrentTrack,
+                isPlaying: s.isPlaying,
+                isLoading: s.isLoading,
+                accessibilityLabel: s.accessibilityLabel,
+                liveLyric: s.liveLyric,
+                ink: ink
+            ),
+            onTap: showNowPlaying,
+            onTogglePlayPause: player.togglePlayPause,
+            onNext: player.next,
+            onPrevious: player.previous,
+            onSwipeUp: showNowPlaying
         )
-    }
-
-    private var previousTrackSnapshot: MiniPlayerTrackSnapshot? {
-        guard let idx = PlaybackAdvancePlan.previousIndex(
-            queueCount: player.activeQueue.count,
-            currentIndex: player.currentIndex,
-            isFM: player.isFMMode,
-            repeatMode: player.repeatMode
-        ), player.activeQueue.indices.contains(idx) else { return nil }
-        return MiniPlayerTrackSnapshot(track: player.activeQueue[idx])
-    }
-
-    private var nextTrackSnapshot: MiniPlayerTrackSnapshot? {
-        if let first = player.playNextList.first {
-            return MiniPlayerTrackSnapshot(track: first)
-        }
-        let nextIndex = player.currentIndex + 1
-        if player.activeQueue.indices.contains(nextIndex) {
-            return MiniPlayerTrackSnapshot(track: player.activeQueue[nextIndex])
-        }
-        if player.isFMMode, let firstFM = player.fmUpcoming.first {
-            return MiniPlayerTrackSnapshot(track: firstFM)
-        }
-        if player.repeatMode == .all, let first = player.activeQueue.first {
-            return MiniPlayerTrackSnapshot(track: first)
-        }
-        return nil
-    }
-
-    private var artworkSize: CGFloat {
-        presentation.isInline ? 30 : 32
-    }
-
-    private var controlSize: CGFloat { presentation.isInline ? 34 : 32 }
-    private var controlIconSize: CGFloat { presentation.isInline ? 18 : 17 }
-
-    private var nowPlayingAccessibilityLabel: String {
-        let title = player.currentTrack?.name ?? String(localized: "正在播放")
-        guard let artist = player.currentTrack?.artistNames, !artist.isEmpty else {
-            return title
-        }
-        return "\(title)，\(artist)"
+        .equatable()
     }
 
     private var verticalExpandGesture: some Gesture {
@@ -412,6 +446,88 @@ struct IOSMiniPlayerBar: View {
     }
 }
 
+private struct MiniPlayerBarSnapshot: Equatable {
+    let playerID: ObjectIdentifier
+    let presentation: IOSMiniPlayerBar.Presentation
+    let current: MiniPlayerTrackSnapshot
+    let previous: MiniPlayerTrackSnapshot?
+    let next: MiniPlayerTrackSnapshot?
+    let isFMMode: Bool
+    let hasCurrentTrack: Bool
+    let isPlaying: Bool
+    let isLoading: Bool
+    let accessibilityLabel: String
+    let liveLyric: String?
+    let ink: Color?
+
+    var isInline: Bool { presentation.isInline }
+    var drawsBackground: Bool { presentation.drawsBackground }
+    var artworkSize: CGFloat { isInline ? 30 : 32 }
+    var controlSize: CGFloat { isInline ? 34 : 32 }
+    var controlIconSize: CGFloat { isInline ? 18 : 17 }
+}
+
+private struct MiniPlayerBarContent: View, Equatable {
+    let snapshot: MiniPlayerBarSnapshot
+    let onTap: () -> Void
+    let onTogglePlayPause: () -> Void
+    let onNext: () -> Void
+    let onPrevious: () -> Void
+    let onSwipeUp: () -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.snapshot == rhs.snapshot
+    }
+
+    // Cover, type, control sizes and spacing: expanded keeps MeloX's iOS bar;
+    // collapsed inline (`⭕️播放栏⭕️`) mirrors Apple Music's full-height inline pill.
+    var body: some View {
+        HStack(spacing: snapshot.isInline ? 8 : 6) {
+            MiniPlayerSwipeCarousel(
+                current: snapshot.current,
+                previous: snapshot.previous,
+                next: snapshot.next,
+                isInline: snapshot.isInline,
+                isFMMode: snapshot.isFMMode,
+                hasCurrentTrack: snapshot.hasCurrentTrack,
+                artworkSize: snapshot.artworkSize,
+                accessibilityLabel: snapshot.accessibilityLabel,
+                liveLyric: snapshot.liveLyric,
+                ink: snapshot.ink,
+                onTap: onTap,
+                onNext: onNext,
+                onPrevious: onPrevious,
+                onSwipeUp: onSwipeUp
+            )
+
+            if !snapshot.isInline {
+                PlayerTransportButton(icon: "backward.fill", label: "上一首", size: snapshot.controlIconSize,
+                                      width: snapshot.controlSize, tint: snapshot.ink ?? PlayerControlAppearance.barTint,
+                                      height: snapshot.controlSize, disabled: snapshot.isFMMode,
+                                      action: onPrevious)
+                    .transition(.identity)
+            }
+
+            PlayerPlayPauseButton(isPlaying: snapshot.isPlaying, isLoading: snapshot.isLoading,
+                                  size: snapshot.controlIconSize, width: snapshot.controlSize,
+                                  tint: snapshot.ink ?? PlayerControlAppearance.barTint,
+                                  height: snapshot.controlSize, action: onTogglePlayPause)
+
+            if !snapshot.isInline {
+                PlayerTransportButton(icon: "forward.fill", label: "下一首", size: snapshot.controlIconSize,
+                                      width: snapshot.controlSize, tint: snapshot.ink ?? PlayerControlAppearance.barTint,
+                                      height: snapshot.controlSize, action: onNext)
+                    .transition(.identity)
+            }
+        }
+        .padding(.leading, snapshot.isInline ? 15 : 16)
+        .padding(.trailing, snapshot.isInline ? 10 : 20)
+        .padding(.vertical, snapshot.isInline ? 5 : 6)
+        .frame(maxWidth: .infinity, maxHeight: snapshot.drawsBackground ? .infinity : nil)
+        .animation(nil, value: snapshot.isInline)
+    }
+}
+
 private struct MiniPlayerTrackSnapshot: Equatable {
     let id: Int
     let name: String
@@ -433,9 +549,9 @@ private struct MiniPlayerTrackSnapshot: Equatable {
     }
 }
 
-/// Isolated swipe carousel. On iOS inline mode, uses a native UIKit
-/// `UIPanGestureRecognizer` + `CGAffineTransform` carousel so dragging runs at
-/// locked 120Hz with zero SwiftUI or Liquid Glass re-evaluations per frame.
+/// Isolated swipe carousel. On iOS, both expanded and inline presentations reuse
+/// the exact same UIKit `CarouselView` instance so minimizing into the inline pill
+/// never tears down and rebuilds the view tree or flashes an unloaded artwork placeholder.
 private struct MiniPlayerSwipeCarousel: View {
     let current: MiniPlayerTrackSnapshot
     let previous: MiniPlayerTrackSnapshot?
@@ -444,8 +560,9 @@ private struct MiniPlayerSwipeCarousel: View {
     let isFMMode: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
-    let liveLyric: String?
     let accessibilityLabel: String
+    let liveLyric: String?
+    var ink: Color? = nil
     let onTap: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
@@ -453,37 +570,37 @@ private struct MiniPlayerSwipeCarousel: View {
 
     var body: some View {
         #if os(iOS)
-        if isInline {
-            IOSInlineMiniPlayerCarousel(
-                current: current,
-                previous: previous,
-                next: next,
-                isFMMode: isFMMode,
-                hasCurrentTrack: hasCurrentTrack,
-                artworkSize: artworkSize,
-                liveLyric: liveLyric,
-                onTap: onTap,
-                onNext: onNext,
-                onPrevious: onPrevious,
-                onSwipeUp: onSwipeUp
-            )
-            .frame(maxWidth: .infinity)
-            .frame(height: max(artworkSize, 34))
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(accessibilityLabel)
-            .accessibilityHint("点按打开正在播放，左右滑动切歌")
-            .accessibilityAddTraits(.isButton)
-        } else {
-            expandedSummaryButton
-        }
+        IOSInlineMiniPlayerCarousel(
+            current: current,
+            previous: isInline ? previous : nil,
+            next: isInline ? next : nil,
+            allowsHorizontalSwipe: isInline,
+            isFMMode: isFMMode,
+            hasCurrentTrack: hasCurrentTrack,
+            artworkSize: artworkSize,
+            liveLyric: liveLyric,
+            ink: ink,
+            onTap: onTap,
+            onNext: onNext,
+            onPrevious: onPrevious,
+            onSwipeUp: onSwipeUp
+        )
+        .frame(maxWidth: .infinity)
+        .frame(height: max(artworkSize, 34))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityHint(isInline ? "点按打开正在播放，左右滑动切歌" : "打开正在播放")
+        .accessibilityAddTraits(.isButton)
         #else
         expandedSummaryButton
         #endif
     }
 
+    #if !os(iOS)
     private var expandedSummaryButton: some View {
         Button(action: onTap) {
-            MiniPlayerCurrentRow(track: current, isInline: isInline, artworkSize: artworkSize, liveLyric: liveLyric)
+            MiniPlayerCurrentRow(track: current, isInline: isInline, artworkSize: artworkSize,
+                                 liveLyric: liveLyric, ink: ink)
                 .equatable()
                 .contentShape(Rectangle())
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -493,6 +610,7 @@ private struct MiniPlayerSwipeCarousel: View {
         .accessibilityLabel(accessibilityLabel)
         .accessibilityHint("打开正在播放")
     }
+    #endif
 }
 
 #if os(iOS)
@@ -500,10 +618,12 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
     let current: MiniPlayerTrackSnapshot
     let previous: MiniPlayerTrackSnapshot?
     let next: MiniPlayerTrackSnapshot?
+    let allowsHorizontalSwipe: Bool
     let isFMMode: Bool
     let hasCurrentTrack: Bool
     let artworkSize: CGFloat
     let liveLyric: String?
+    var ink: Color? = nil
     let onTap: () -> Void
     let onNext: () -> Void
     let onPrevious: () -> Void
@@ -518,9 +638,18 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         view.onNext = onNext
         view.onPrevious = onPrevious
         view.onSwipeUp = onSwipeUp
+        view.allowsHorizontalSwipe = allowsHorizontalSwipe
         view.isFMMode = isFMMode
         view.hasCurrentTrack = hasCurrentTrack
-        view.update(current: current, previous: previous, next: next, artworkSize: artworkSize, liveLyric: liveLyric)
+        view.update(
+            current: current,
+            previous: previous,
+            next: next,
+            allowsHorizontalSwipe: allowsHorizontalSwipe,
+            artworkSize: artworkSize,
+            liveLyric: liveLyric
+        )
+        view.updateInk(ink.map(UIColor.init))
     }
 
     final class CarouselView: UIView, UIGestureRecognizerDelegate {
@@ -528,6 +657,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         var onNext: (() -> Void)?
         var onPrevious: (() -> Void)?
         var onSwipeUp: (() -> Void)?
+        var allowsHorizontalSwipe = false
         var isFMMode = false
         var hasCurrentTrack = false
 
@@ -539,9 +669,16 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private var hasPrev = false
         private var hasNext = false
         private var currentSnapshot: MiniPlayerTrackSnapshot?
-        private var previousSnapshot: MiniPlayerTrackSnapshot?
-        private var nextSnapshot: MiniPlayerTrackSnapshot?
         private var liveLyricLine: String?
+        private var pendingPreviousSnapshot: MiniPlayerTrackSnapshot?
+        private var pendingNextSnapshot: MiniPlayerTrackSnapshot?
+        private var configuredPreviousSnapshot: MiniPlayerTrackSnapshot?
+        private var configuredNextSnapshot: MiniPlayerTrackSnapshot?
+        private var lastArtworkSize: CGFloat = 32
+        private var lastAllowsHorizontalSwipe: Bool?
+        private var lastInk: UIColor?
+        private var didApplyInitialInk = false
+        private var isShowingAdjacentSlots = false
         private var isCommitting = false
         private var dragAxis: Axis?
         private let gap: CGFloat = 12
@@ -556,9 +693,14 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
             trackStrip.backgroundColor = .clear
             addSubview(trackStrip)
+            // Keep adjacent slots hidden at rest and behind `currentSlot` in Z-order
+            // so tab-bar collapse/expand layout animations can never sweep next-track
+            // artwork across the current slot.
+            prevSlot.isHidden = true
+            nextSlot.isHidden = true
             trackStrip.addSubview(prevSlot)
-            trackStrip.addSubview(currentSlot)
             trackStrip.addSubview(nextSlot)
+            trackStrip.addSubview(currentSlot)
 
             let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
             pan.delegate = self
@@ -581,42 +723,116 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             guard !isCommitting else { return }
             let w = bounds.width
             let h = bounds.height
-            let pw = pageWidth
             trackStrip.bounds = CGRect(x: 0, y: 0, width: w, height: h)
             trackStrip.center = CGPoint(x: w / 2, y: h / 2)
-            prevSlot.frame = CGRect(x: -pw, y: 0, width: w, height: h)
             currentSlot.frame = CGRect(x: 0, y: 0, width: w, height: h)
-            nextSlot.frame = CGRect(x: pw, y: 0, width: w, height: h)
+            // Only lay out adjacent slots while actively swiping, and always without
+            // inherited UIKit animations so collapse/expand morphs never animate them.
+            if isShowingAdjacentSlots {
+                let pw = pageWidth
+                UIView.performWithoutAnimation {
+                    prevSlot.frame = CGRect(x: -pw, y: 0, width: w, height: h)
+                    nextSlot.frame = CGRect(x: pw, y: 0, width: w, height: h)
+                }
+            }
         }
 
         func update(
             current: MiniPlayerTrackSnapshot,
             previous: MiniPlayerTrackSnapshot?,
             next: MiniPlayerTrackSnapshot?,
+            allowsHorizontalSwipe: Bool,
             artworkSize: CGFloat,
             liveLyric: String?
         ) {
-            hasPrev = previous != nil
-            hasNext = next != nil
+            let sizeChanged = abs(lastArtworkSize - artworkSize) > 0.1
+            let modeChanged = lastAllowsHorizontalSwipe != allowsHorizontalSwipe
+            lastArtworkSize = artworkSize
+            lastAllowsHorizontalSwipe = allowsHorizontalSwipe
 
-            let currentChanged = currentSnapshot != current
+            hasPrev = allowsHorizontalSwipe && previous != nil
+            hasNext = allowsHorizontalSwipe && next != nil
+            pendingPreviousSnapshot = allowsHorizontalSwipe ? previous : nil
+            pendingNextSnapshot = allowsHorizontalSwipe ? next : nil
+
+            let currentChanged = currentSnapshot != current || sizeChanged
             if currentChanged {
                 currentSnapshot = current
                 currentSlot.configure(track: current, artworkSize: artworkSize)
             }
-            if liveLyricLine != liveLyric || currentChanged {
+            if currentChanged || liveLyricLine != liveLyric {
                 liveLyricLine = liveLyric
                 currentSlot.applyLiveLyric(liveLyric)
             }
-            if previousSnapshot != previous {
-                previousSnapshot = previous
-                prevSlot.isHidden = previous == nil
-                if let previous { prevSlot.configure(track: previous, artworkSize: artworkSize) }
+
+            if !allowsHorizontalSwipe {
+                if modeChanged || isShowingAdjacentSlots {
+                    hideAdjacentSlots(cancelLoads: true)
+                    if !isCommitting {
+                        trackStrip.transform = .identity
+                    }
+                }
+            } else if isShowingAdjacentSlots {
+                syncAdjacentSlotsIfNeeded(sizeChanged: sizeChanged)
             }
-            if nextSnapshot != next {
-                nextSnapshot = next
-                nextSlot.isHidden = next == nil
-                if let next { nextSlot.configure(track: next, artworkSize: artworkSize) }
+        }
+
+        func updateInk(_ ink: UIColor?) {
+            if didApplyInitialInk && lastInk == ink { return }
+            didApplyInitialInk = true
+            lastInk = ink
+            prevSlot.applyInk(ink)
+            currentSlot.applyInk(ink)
+            nextSlot.applyInk(ink)
+        }
+
+        private func showAdjacentSlotsForDrag() {
+            guard allowsHorizontalSwipe else { return }
+            isShowingAdjacentSlots = true
+            let w = bounds.width
+            let h = bounds.height
+            let pw = pageWidth
+            UIView.performWithoutAnimation {
+                syncAdjacentSlotsIfNeeded(sizeChanged: false)
+                prevSlot.frame = CGRect(x: -pw, y: 0, width: w, height: h)
+                nextSlot.frame = CGRect(x: pw, y: 0, width: w, height: h)
+                prevSlot.isHidden = pendingPreviousSnapshot == nil
+                nextSlot.isHidden = pendingNextSnapshot == nil
+                prevSlot.layoutIfNeeded()
+                nextSlot.layoutIfNeeded()
+            }
+        }
+
+        private func syncAdjacentSlotsIfNeeded(sizeChanged: Bool) {
+            if configuredPreviousSnapshot != pendingPreviousSnapshot || sizeChanged {
+                configuredPreviousSnapshot = pendingPreviousSnapshot
+                if let previous = pendingPreviousSnapshot {
+                    prevSlot.configure(track: previous, artworkSize: lastArtworkSize)
+                } else {
+                    prevSlot.cancelImageLoad()
+                }
+            }
+            if configuredNextSnapshot != pendingNextSnapshot || sizeChanged {
+                configuredNextSnapshot = pendingNextSnapshot
+                if let next = pendingNextSnapshot {
+                    nextSlot.configure(track: next, artworkSize: lastArtworkSize)
+                } else {
+                    nextSlot.cancelImageLoad()
+                }
+            }
+            prevSlot.isHidden = !isShowingAdjacentSlots || pendingPreviousSnapshot == nil
+            nextSlot.isHidden = !isShowingAdjacentSlots || pendingNextSnapshot == nil
+        }
+
+        private func hideAdjacentSlots(cancelLoads: Bool) {
+            isShowingAdjacentSlots = false
+            prevSlot.isHidden = true
+            nextSlot.isHidden = true
+            if cancelLoads {
+                configuredPreviousSnapshot = nil
+                configuredNextSnapshot = nil
+                prevSlot.cancelImageLoad()
+                nextSlot.cancelImageLoad()
             }
         }
 
@@ -628,7 +844,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard let pan = gestureRecognizer as? UIPanGestureRecognizer else { return true }
             let v = pan.velocity(in: self)
-            return abs(v.x) > 10 || v.y < -10
+            if allowsHorizontalSwipe && abs(v.x) > 10 { return true }
+            return v.y < -10
         }
 
         func gestureRecognizer(
@@ -646,15 +863,19 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             switch pan.state {
             case .began:
                 dragAxis = nil
-                haptic.prepare()
+                if allowsHorizontalSwipe { haptic.prepare() }
                 currentSlot.pauseMarquee()
 
             case .changed:
                 if dragAxis == nil {
                     guard abs(translation.x) >= 6 || abs(translation.y) >= 6 else { return }
-                    dragAxis = abs(translation.x) >= abs(translation.y) ? .horizontal : .vertical
+                    dragAxis = (allowsHorizontalSwipe && abs(translation.x) >= abs(translation.y))
+                        ? .horizontal : .vertical
+                    if dragAxis == .horizontal {
+                        showAdjacentSlotsForDrag()
+                    }
                 }
-                guard dragAxis == .horizontal else { return }
+                guard allowsHorizontalSwipe, dragAxis == .horizontal else { return }
                 let pw = pageWidth
                 let dx: CGFloat
                 if translation.x < 0 {
@@ -676,7 +897,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     return
                 }
 
-                guard axis == .horizontal else {
+                guard allowsHorizontalSwipe, axis == .horizontal else {
+                    hideAdjacentSlots(cancelLoads: false)
                     currentSlot.resumeMarquee()
                     return
                 }
@@ -696,7 +918,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                     haptic.impactOccurred()
                     let targetX: CGFloat = triggeredNext ? -pw : pw
                     let incomingSlot = triggeredNext ? nextSlot : prevSlot
-                    let incomingSnapshot = triggeredNext ? nextSnapshot : previousSnapshot
+                    let incomingSnapshot = triggeredNext ? pendingNextSnapshot : pendingPreviousSnapshot
                     UIView.animate(
                         withDuration: 0.20,
                         delay: 0,
@@ -708,8 +930,10 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                             self.currentSnapshot = incomingSnapshot
                             self.currentSlot.adopt(from: incomingSlot, track: incomingSnapshot)
                             self.liveLyricLine = nil
+                            self.currentSlot.applyLiveLyric(nil)
                         }
                         self.trackStrip.transform = .identity
+                        self.hideAdjacentSlots(cancelLoads: false)
                         self.isCommitting = false
                         if triggeredNext {
                             self.onNext?()
@@ -740,6 +964,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             ) {
                 self.trackStrip.transform = .identity
             } completion: { _ in
+                if self.dragAxis == nil && !self.isCommitting {
+                    self.hideAdjacentSlots(cancelLoads: false)
+                }
                 self.currentSlot.resumeMarquee()
             }
         }
@@ -758,6 +985,15 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         private let maskLayer = CAGradientLayer()
         private let gap: CGFloat = 32
         private let speed: CGFloat = 28
+        private var isAnimating = false
+
+        var textColor: UIColor {
+            didSet {
+                guard textColor != oldValue else { return }
+                primaryLabel.textColor = textColor
+                duplicateLabel.textColor = textColor
+            }
+        }
 
         var text: String = "" {
             didSet {
@@ -768,16 +1004,9 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             }
         }
 
-        func setText(_ value: String, color: UIColor) {
-            primaryLabel.textColor = color
-            duplicateLabel.textColor = color
-            if text != value {
-                text = value
-            }
-        }
-
         init(allowsMarquee: Bool, font: UIFont, textColor: UIColor) {
             self.allowsMarquee = allowsMarquee
+            self.textColor = textColor
             super.init(frame: .zero)
             backgroundColor = .clear
             clipsToBounds = true
@@ -833,19 +1062,36 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 maskLayer.frame = bounds
+                if maskLayer.locations == nil {
+                    let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(clipW, 1))))
+                    maskLayer.locations = [0, 0, NSNumber(value: trailingStop), 1]
+                }
                 CATransaction.commit()
                 if layer.mask !== maskLayer { layer.mask = maskLayer }
             } else {
                 strip.frame = CGRect(x: 0, y: 0, width: clipW, height: h)
-                strip.layer.removeAnimation(forKey: "marquee.scroll")
-                maskLayer.removeAnimation(forKey: "marquee.mask")
+                if isAnimating {
+                    isAnimating = false
+                    strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+                    maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
+                }
                 if layer.mask != nil { layer.mask = nil }
             }
         }
 
+        func setText(_ value: String, color: UIColor) {
+            primaryLabel.textColor = color
+            duplicateLabel.textColor = color
+            if text != value {
+                text = value
+            }
+        }
+
         func stopAnimation() {
-            strip.layer.removeAnimation(forKey: "marquee.scroll")
-            maskLayer.removeAnimation(forKey: "marquee.mask")
+            guard isAnimating else { return }
+            isAnimating = false
+            strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+            maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
             if overflows {
                 let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
                 CATransaction.begin()
@@ -856,97 +1102,66 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         }
 
         func startAnimation(pauseDuration: Double, totalDuration: Double) {
-            strip.layer.removeAnimation(forKey: "marquee.scroll")
-            maskLayer.removeAnimation(forKey: "marquee.mask")
+            strip.layer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.scrollKey)
+            maskLayer.removeAnimation(forKey: MarqueeCoreAnimationBuilder.maskKey)
+            isAnimating = false
             guard overflows, totalDuration > 0 else { return }
 
             let rowScrollDuration = scrollDuration
             guard rowScrollDuration > 0 else { return }
-            let distance = measuredWidth + gap
-            let pauseEnd = min(0.99, max(0.0, pauseDuration / totalDuration))
-            let scrollEnd = min(1.0, max(pauseEnd + 0.001, (pauseDuration + rowScrollDuration) / totalDuration))
-            let waitsAtEnd = scrollEnd < 0.999
-
-            let scroll = CAKeyframeAnimation(keyPath: "transform.translation.x")
-            if waitsAtEnd {
-                scroll.values = [0, 0, -distance, -distance]
-                scroll.keyTimes = [0, NSNumber(value: pauseEnd), NSNumber(value: scrollEnd), 1]
-                scroll.timingFunctions = [
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                ]
-            } else {
-                scroll.values = [0, 0, -distance]
-                scroll.keyTimes = [0, NSNumber(value: pauseEnd), 1]
-                scroll.timingFunctions = [
-                    CAMediaTimingFunction(name: .linear),
-                    CAMediaTimingFunction(name: .linear),
-                ]
-            }
-            scroll.duration = totalDuration
-            scroll.repeatCount = .infinity
-            scroll.isRemovedOnCompletion = false
-            strip.layer.add(scroll, forKey: "marquee.scroll")
-
-            let leadingFade = Double(min(0.10, 10 / max(bounds.width, 1)))
-            let trailingStop = Double(max(0.08, 1 - min(0.14, 14 / max(bounds.width, 1))))
-            let ramp = min(0.18 / totalDuration, (scrollEnd - pauseEnd) * 0.2)
-            let restLocations: [NSNumber] = [0, 0, NSNumber(value: trailingStop), 1]
-            let activeLocations: [NSNumber] = [0, NSNumber(value: leadingFade), NSNumber(value: trailingStop), 1]
 
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             maskLayer.frame = bounds
-            maskLayer.locations = restLocations
             CATransaction.commit()
             if layer.mask !== maskLayer { layer.mask = maskLayer }
 
-            let maskAnim = CAKeyframeAnimation(keyPath: "locations")
-            if waitsAtEnd {
-                maskAnim.values = [
-                    restLocations, restLocations, activeLocations, activeLocations, restLocations, restLocations,
-                ]
-                maskAnim.keyTimes = [
-                    0,
-                    NSNumber(value: pauseEnd),
-                    NSNumber(value: min(scrollEnd, pauseEnd + ramp)),
-                    NSNumber(value: max(pauseEnd, scrollEnd - ramp)),
-                    NSNumber(value: scrollEnd),
-                    1,
-                ]
-            } else {
-                maskAnim.values = [
-                    restLocations, restLocations, activeLocations, activeLocations, restLocations,
-                ]
-                maskAnim.keyTimes = [
-                    0,
-                    NSNumber(value: pauseEnd),
-                    NSNumber(value: min(1.0, pauseEnd + ramp)),
-                    NSNumber(value: max(pauseEnd, 1.0 - ramp)),
-                    1,
-                ]
-            }
-            maskAnim.duration = totalDuration
-            maskAnim.repeatCount = .infinity
-            maskAnim.isRemovedOnCompletion = false
-            maskLayer.add(maskAnim, forKey: "marquee.mask")
+            let spec = MarqueeAnimationSpec(
+                resetKey: text,
+                containerWidth: bounds.width,
+                rowHeight: max(bounds.height, 16),
+                contentWidth: measuredWidth,
+                gap: gap,
+                pauseDuration: pauseDuration,
+                rowScrollDuration: rowScrollDuration,
+                totalDuration: totalDuration,
+                cycleStartTime: CACurrentMediaTime()
+            )
+            MarqueeCoreAnimationBuilder.apply(
+                spec: spec,
+                to: strip.layer,
+                maskLayer: maskLayer,
+                maxLeadingFade: 0.10,
+                leadingFadeWidth: 10,
+                maxTrailingFade: 0.14,
+                trailingFadeWidth: 14
+            )
+            isAnimating = true
         }
     }
 
     private final class SlotView: UIView {
+        /// Small synchronous thumbnail cache so track switches or view re-attachments
+        /// display cached mini-player artwork on frame 0 without a gray placeholder flash.
+        private static let thumbCache: NSCache<NSURL, UIImage> = {
+            let cache = NSCache<NSURL, UIImage>()
+            cache.countLimit = 12
+            return cache
+        }()
+
         private let allowsMarquee: Bool
         private let imageView = UIImageView()
         private let titleLine: MarqueeLineView
         private let artistLine: MarqueeLineView
         private var imageTask: Task<Void, Never>?
         private var loadedURL: URL?
-        private var currentArtworkSize: CGFloat = 30
+        private var currentArtworkSize: CGFloat = 32
         private var marqueeWorkItem: DispatchWorkItem?
         private var isMarqueePaused = false
         private var lastLaidOutTextWidth: CGFloat = 0
         private var currentArtist: String = ""
         private var currentLyric: String?
+        private var lastInk: UIColor?
 
         init(allowsMarquee: Bool) {
             self.allowsMarquee = allowsMarquee
@@ -976,6 +1191,11 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         required init?(coder: NSCoder) { fatalError() }
 
+        deinit {
+            imageTask?.cancel()
+            marqueeWorkItem?.cancel()
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
             let size = currentArtworkSize
@@ -1003,25 +1223,54 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             }
         }
 
+        func applyInk(_ ink: UIColor?) {
+            lastInk = ink
+            let primary = ink ?? .label
+            titleLine.textColor = primary
+            artistLine.textColor = currentLyric == nil
+                ? primary.withAlphaComponent(0.62)
+                : UIColor(Theme.accent)
+        }
+
+        func cancelImageLoad() {
+            imageTask?.cancel()
+            imageTask = nil
+        }
+
         func configure(track: MiniPlayerTrackSnapshot, artworkSize: CGFloat) {
+            let textChanged = titleLine.text != track.name
+            let sizeChanged = abs(currentArtworkSize - artworkSize) > 0.1
             currentArtworkSize = artworkSize
             titleLine.text = track.name
             currentArtist = track.artistNames
             currentLyric = nil
-            artistLine.setText(track.artistNames, color: UIColor.label.withAlphaComponent(0.62))
-            setNeedsLayout()
-            layoutIfNeeded()
-            scheduleMarqueeIfNeeded()
+            artistLine.setText(track.artistNames,
+                               color: (lastInk ?? .label).withAlphaComponent(0.62))
+            if textChanged || sizeChanged {
+                setNeedsLayout()
+                if textChanged {
+                    scheduleMarqueeIfNeeded()
+                }
+            }
 
             let url = track.picUrl?.resizedImageURL(128)
             if url != loadedURL {
                 loadedURL = url
                 imageTask?.cancel()
+                imageTask = nil
                 if let url {
-                    imageTask = Task { @MainActor [weak self] in
-                        let img = await ImageCache.shared.image(for: url)
-                        guard !Task.isCancelled, let self, self.loadedURL == url else { return }
-                        self.imageView.image = img
+                    if let cached = Self.thumbCache.object(forKey: url as NSURL) {
+                        imageView.image = cached
+                    } else {
+                        imageView.image = nil
+                        imageTask = Task { @MainActor [weak self] in
+                            let img = await ImageCache.shared.image(for: url)
+                            if let img {
+                                Self.thumbCache.setObject(img, forKey: url as NSURL)
+                            }
+                            guard !Task.isCancelled, let self, self.loadedURL == url else { return }
+                            self.imageView.image = img
+                        }
                     }
                 } else {
                     imageView.image = nil
@@ -1031,15 +1280,16 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
         func adopt(from other: SlotView, track: MiniPlayerTrackSnapshot) {
             imageTask?.cancel()
+            imageTask = nil
             loadedURL = other.loadedURL
             imageView.image = other.imageView.image
             titleLine.text = track.name
             currentArtist = track.artistNames
             currentLyric = nil
-            artistLine.setText(track.artistNames, color: UIColor.label.withAlphaComponent(0.62))
+            artistLine.setText(track.artistNames,
+                               color: (lastInk ?? .label).withAlphaComponent(0.62))
             isMarqueePaused = false
             setNeedsLayout()
-            layoutIfNeeded()
             scheduleMarqueeIfNeeded()
         }
 
@@ -1052,7 +1302,8 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
             if let next {
                 artistLine.setText(next, color: UIColor(Theme.accent))
             } else {
-                artistLine.setText(currentArtist, color: UIColor.label.withAlphaComponent(0.62))
+                artistLine.setText(currentArtist,
+                                   color: (lastInk ?? .label).withAlphaComponent(0.62))
             }
             setNeedsLayout()
             layoutIfNeeded()
@@ -1062,6 +1313,7 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
         func pauseMarquee() {
             isMarqueePaused = true
             marqueeWorkItem?.cancel()
+            marqueeWorkItem = nil
             titleLine.stopAnimation()
             artistLine.stopAnimation()
         }
@@ -1080,8 +1332,6 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
 
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isMarqueePaused else { return }
-                self.titleLine.layoutIfNeeded()
-                self.artistLine.layoutIfNeeded()
                 let titleDuration = self.titleLine.scrollDuration
                 let artistDuration = self.artistLine.isHidden ? 0 : self.artistLine.scrollDuration
                 let maxScroll = max(titleDuration, artistDuration)
@@ -1094,17 +1344,21 @@ private struct IOSInlineMiniPlayerCarousel: UIViewRepresentable {
                 }
             }
             marqueeWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: work)
+            // Debounce past tab-bar collapse/expand morph frames so CoreAnimation
+            // marquee setup never contends with Liquid Glass layout transitions.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.16, execute: work)
         }
     }
 }
 #endif
 
+#if !os(iOS)
 private struct MiniPlayerCurrentRow: View, Equatable {
     let track: MiniPlayerTrackSnapshot
     let isInline: Bool
     let artworkSize: CGFloat
     let liveLyric: String?
+    var ink: Color? = nil
 
     var body: some View {
         let secondaryText = liveLyric ?? track.artistNames
@@ -1123,14 +1377,14 @@ private struct MiniPlayerCurrentRow: View, Equatable {
             ) {
                 Text(track.name)
                     .font(isInline ? .footnote.weight(.semibold) : .system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(ink ?? Color.primary)
                     .lineLimit(1)
             } secondary: {
                 // Use primary with alpha instead of `.secondary` so iOS 26 Liquid Glass
                 // vibrancy does not delay rendering the artist name after dismissing Now Playing.
                 Text(secondaryText)
                     .font(.system(size: 12, weight: isLyric ? .medium : .regular))
-                    .foregroundStyle(isLyric ? Theme.accent : Color.primary.opacity(0.62))
+                    .foregroundStyle(isLyric ? Theme.accent : (ink ?? Color.primary).opacity(0.62))
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1138,27 +1392,7 @@ private struct MiniPlayerCurrentRow: View, Equatable {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
-
-private struct MiniPlayerAdjacentRow: View, Equatable {
-    let track: MiniPlayerTrackSnapshot
-    let artworkSize: CGFloat
-
-    var body: some View {
-        HStack(spacing: 8) {
-            CachedAsyncImage(url: track.picUrl?.resizedImageURL(128), animated: false)
-                .frame(width: artworkSize, height: artworkSize)
-                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-
-            Text(track.name)
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .allowsHitTesting(false)
-    }
-}
+#endif
 
 /// Where the round buttons beside the mini player lead.
 enum LandscapeShortcut: Hashable {
@@ -1166,11 +1400,7 @@ enum LandscapeShortcut: Hashable {
     case library(Destination)
 
     static let leading: [LandscapeShortcut] = [.tab(.home), .tab(.explore), .tab(.library), .tab(.search)]
-    #if os(iOS)
     static let trailing: [LandscapeShortcut] = [.library(.likedSongs), .library(.cloud), .library(.downloaded), .library(.collections)]
-    #else
-    static let trailing: [LandscapeShortcut] = [.library(.cloud), .library(.recents), .library(.downloaded), .library(.collections)]
-    #endif
 
     var icon: String {
         switch self {
@@ -1265,6 +1495,7 @@ struct LandscapeChromeBar: View {
     /// page in a still transaction once its picture is held, which left the right
     /// capsule's pill jumping late while the left one slid.
     @State private var chosen: LandscapeShortcut?
+    @State private var chosenGeneration = 0
     @StateObject private var leadingEngine = LiquidGlassTabBarEngine()
     @StateObject private var trailingEngine = LiquidGlassTabBarEngine()
     /// The scheme each capsule's glass currently gives its content.
@@ -1340,11 +1571,13 @@ struct LandscapeChromeBar: View {
 
     private func choose(_ item: LandscapeShortcut) {
         chosen = item
+        chosenGeneration &+= 1
+        let generation = chosenGeneration
         // A turn later, so the pill's first frames are committed before the page work.
         DispatchQueue.main.async { onSelect(item) }
         // A choice that opens nothing (云盘 asking for a login first) hands back to the page.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
-            if chosen == item { chosen = nil }
+            if chosenGeneration == generation, chosen == item { chosen = nil }
         }
     }
 
@@ -1354,8 +1587,13 @@ private enum LandscapeShortcutGroup {
     static let innerInset: CGFloat = 4
 
     static func metrics(for cellWidth: CGFloat) -> TabBarItemLabel.Metrics {
+        #if os(macOS)
+        let icon = min(max((cellWidth * 0.32).rounded(), 16), 18)
+        return .init(iconSize: icon, libraryIconSize: icon + 2.5, titleSize: 0, spacing: 0)
+        #else
         let icon = min(max((cellWidth * 0.37).rounded(), 19), 23)
         return .init(iconSize: icon, libraryIconSize: icon + 3, titleSize: 0, spacing: 0)
+        #endif
     }
 }
 
