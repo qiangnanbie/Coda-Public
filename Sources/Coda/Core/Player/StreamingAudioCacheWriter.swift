@@ -14,6 +14,8 @@ final class StreamingAudioCacheWriter {
     private var fillRetryCount = 0
     private var rangeRequestsUnsupported = false
     private var cancelled = false
+    /// Populated once the streaming cache finishes committing to its final local file URL.
+    private(set) var completedFileURL: URL?
 
     private init(file: StreamingAudioCacheFile, url: URL, onFailed: (@MainActor @Sendable () -> Void)?) {
         self.file = file

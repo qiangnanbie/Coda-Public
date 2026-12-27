@@ -1168,7 +1168,11 @@ struct NowPlayingView: View {
                                     && (!allowsArtwork || showsSingleColumnLyrics)) {
                     // Only the resident page layers animate. Do not propagate
                     // a layout animation into the lyric glyphs or volume slider.
-                    portraitControls.revealWithoutAnimation()
+                    var transaction = Transaction(animation: nil)
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        portraitControlsCollapsed = false
+                    }
                     if allowsArtwork {
                         showsSingleColumnLyrics = iPadPanel == .lyrics && playlistTrack == nil
                             ? !showsSingleColumnLyrics : true
