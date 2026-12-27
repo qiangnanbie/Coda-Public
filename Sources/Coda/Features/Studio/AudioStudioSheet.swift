@@ -3,6 +3,7 @@ import SwiftUI
 enum AudioStudioTab: String, CaseIterable, Identifiable {
     case effects = "专业音效"
     case tuning = "专业调节"
+    case accompaniment = "伴奏与分轨"
 
     var id: String { rawValue }
 }
@@ -15,6 +16,9 @@ struct AudioStudioSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @ObservedObject private var studio = AudioStudioManager.shared
     @ObservedObject private var metronome = MetronomeEngine.shared
+    @ObservedObject private var accompaniment = AccompanimentCoordinator.shared
+    @ObservedObject private var stemModels = StemModelManager.shared
+    @ObservedObject private var stemMixer = StemMixerPlayer.shared
     @EnvironmentObject private var player: PlayerService
 
     private var sheetSurface: Color {
@@ -35,6 +39,8 @@ struct AudioStudioSheet: View {
     @State private var newPresetName = ""
     @State private var showSaveTuningAlert = false
     @State private var newTuningPresetName = ""
+    @State private var showModelManager = false
+    @State private var showKaraokeStudio = false
     @State private var targetBPMText = ""
 
     init(initialTab: AudioStudioTab = .effects) {
@@ -63,6 +69,8 @@ struct AudioStudioSheet: View {
                             effectsContent
                         case .tuning:
                             tuningContent
+                        case .accompaniment:
+                            accompanimentContent
                         }
                     }
                     .padding(Theme.Spacing.component)
@@ -77,6 +85,15 @@ struct AudioStudioSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if player.currentTrack != nil {
+                        Button {
+                            showKaraokeStudio = true
+                        } label: {
+                            Label("K 歌", systemImage: "mic.fill")
+                        }
+                    }
                 }
             }
         }
@@ -98,6 +115,97 @@ struct AudioStudioSheet: View {
             Button("保存") {
                 studio.saveCurrentTuningPreset(name: newTuningPresetName)
                 newTuningPresetName = ""
+            }
+        }
+        .sheet(isPresented: $showModelManager) {
+            NavigationStack {
+                StemModelsManagementPage()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { showModelManager = false }
+                        }
+                    }
+            }
+            .preferredColorScheme(colorScheme)
+            #if os(macOS)
+            .frame(minWidth: 520, minHeight: 460)
+            #endif
+        }
+        .sheet(isPresented: $showKaraokeStudio) {
+            if let track = player.currentTrack {
+                KaraokeStudioView(track: track)
+                    .environmentObject(player)
+            }
+        }
+    }
+
+    private var equalizerControls: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+            Toggle("均衡器与前级增益", isOn: $studio.equalizerEnabled)
+                .font(Theme.Typography.cardTitle)
+                .tint(Theme.accent)
+                .accessibilityIdentifier("studioEqualizerEnabled")
+            if studio.equalizerEnabled {
+                Picker("均衡器模式", selection: $studio.simpleEqualizer) {
+                    Text("3 段").tag(true)
+                    Text("10 段").tag(false)
+                }
+                .pickerStyle(.segmented)
+                .accessibilityIdentifier("studioEqualizerMode")
+                if studio.simpleEqualizer {
+                    ForEach(StudioToneBand.allCases, id: \.rawValue) { band in
+                        studioSliderRow(
+                            title: band.title,
+                            valueText: String(format: "%+.1f dB", band.level(in: studio.eqGains)),
+                            value: Binding(get: { Double(band.level(in: studio.eqGains)) }, set: { value in
+                                if !studio.fxEnabled { studio.fxEnabled = true }
+                                studio.eqGains = band.adjusting(studio.eqGains, to: Float(value))
+                            }),
+                            range: -12...12)
+                    }
+                    Text("三段滑块按频段成组调整，同步到十段曲线。").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 4) {
+                        ForEach(0..<10, id: \.self) { idx in
+                            VStack(spacing: 6) {
+                                Text(String(format: "%+.0f", studio.eqGains[idx]))
+                                    .font(.system(size: 9, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(abs(studio.eqGains[idx]) >= 0.5 ? Theme.accent : .secondary)
+
+                                VerticalGainSlider(value: Binding(
+                                    get: { studio.eqGains[idx] },
+                                    set: { newVal in
+                                        if !studio.fxEnabled { studio.fxEnabled = true }
+                                        studio.eqGains[idx] = newVal
+                                    }
+                                ), range: -12...12)
+                                .frame(height: 112)
+
+                                Text(AudioEffectPreset.bandLabels[idx])
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
+
+                studioSliderRow(
+                    title: "前级增益 (Preamp)",
+                    valueText: String(format: "%+.1f dB", studio.preampDB),
+                    value: Binding(get: { Double(studio.preampDB) }, set: {
+                        if !studio.fxEnabled { studio.fxEnabled = true }
+                        studio.preampDB = Float($0)
+                    }),
+                    range: -12...6
+                )
+                Button("保存为预设") { showSavePresetAlert = true }
+                    .font(Theme.Typography.caption.weight(.medium))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.plain)
+            } else {
+                Text("已暂停均衡器、设备频响补偿与前级增益。其他音效和原曲线保持不变。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -216,56 +324,7 @@ struct AudioStudioSheet: View {
                 }
             }
 
-            // 10-Band Professional Equalizer
-            studioCard {
-                VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                    HStack {
-                        Text("10 段专业均衡器 (EQ)")
-                            .font(Theme.Typography.cardTitle)
-                        Spacer()
-                        Button("保存为预设") {
-                            showSavePresetAlert = true
-                        }
-                        .font(Theme.Typography.caption.weight(.medium))
-                        .foregroundStyle(Theme.accent)
-                        .buttonStyle(.plain)
-                    }
-
-                    HStack(spacing: 4) {
-                        ForEach(0..<10, id: \.self) { idx in
-                            VStack(spacing: 6) {
-                                Text(String(format: "%+.0f", studio.eqGains[idx]))
-                                    .font(.system(size: 9, weight: .medium).monospacedDigit())
-                                    .foregroundStyle(abs(studio.eqGains[idx]) >= 0.5 ? Theme.accent : .secondary)
-
-                                VerticalGainSlider(value: Binding(
-                                    get: { studio.eqGains[idx] },
-                                    set: { newVal in
-                                        if !studio.fxEnabled { studio.fxEnabled = true }
-                                        studio.eqGains[idx] = newVal
-                                    }
-                                ), range: -12...12)
-                                .frame(height: 112)
-
-                                Text(AudioEffectPreset.bandLabels[idx])
-                                    .font(.system(size: 9))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                    }
-
-                    studioSliderRow(
-                        title: "前级增益 (Preamp)",
-                        valueText: String(format: "%+.1f dB", studio.preampDB),
-                        value: Binding(get: { Double(studio.preampDB) }, set: {
-                            if !studio.fxEnabled { studio.fxEnabled = true }
-                            studio.preampDB = Float($0)
-                        }),
-                        range: -12...6
-                    )
-                }
-            }
+            studioCard { equalizerControls }
 
             // Spatial, Environment, Bass, Tube Warmth & Mastering Clarity Fine Controls
             studioCard {
@@ -597,13 +656,22 @@ struct AudioStudioSheet: View {
                     }
 
                     HStack(spacing: 8) {
-                        quickPill("原调 0") {
+                        quickPill("原调 0", highlighted: studio.tuning.semitones == 0 && abs(studio.tuning.cents) < 0.5) {
                             studio.tuning.semitones = 0
                             studio.tuning.cents = 0
                         }
-                        quickPill("降 2 键") { studio.tuning.semitones = -2 }
-                        quickPill("升 2 键") { studio.tuning.semitones = 2 }
-                        quickPill("432 Hz (-32¢)") { studio.tuning.cents = -32 }
+                        quickPill("降 2 键", highlighted: studio.tuning.semitones == -2 && abs(studio.tuning.cents) < 0.5) {
+                            studio.tuning.cents = 0
+                            studio.tuning.semitones = -2
+                        }
+                        quickPill("升 2 键", highlighted: studio.tuning.semitones == 2 && abs(studio.tuning.cents) < 0.5) {
+                            studio.tuning.cents = 0
+                            studio.tuning.semitones = 2
+                        }
+                        quickPill("432 Hz (-32¢)", highlighted: studio.tuning.semitones == 0 && abs(studio.tuning.cents + 32) < 0.5) {
+                            studio.tuning.semitones = 0
+                            studio.tuning.cents = -32
+                        }
                     }
                 }
             }
@@ -685,18 +753,6 @@ struct AudioStudioSheet: View {
                         value: $studio.tuning.stereoWidth,
                         range: 0...2.0
                     )
-
-                    Divider().opacity(0.35)
-
-                    studioSliderRow(
-                        title: "实时中置人声减弱（纯 DSP）",
-                        valueText: studio.tuning.dspVocalSuppression < 0.01 ? "关闭" : "\(Int(studio.tuning.dspVocalSuppression * 100))%",
-                        value: $studio.tuning.dspVocalSuppression,
-                        range: 0...1
-                    )
-                    Text("通过中置声道频段衰减降低人声，效果取决于原曲立体声混音；需要真正纯伴奏请使用外部伴奏音源。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -823,6 +879,265 @@ struct AudioStudioSheet: View {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Accompaniment & Optional Local AI Stems
+
+    private var accompanimentContent: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            if let track = player.currentTrack {
+                // Path 1: Online Accompaniment Search (Zero AI Model Download Required)
+                studioCard {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("方式一：在线伴奏匹配")
+                                    .font(Theme.Typography.cardTitle)
+                                Text("免下载 AI 模型，直接从当前音源检索官方伴奏版本")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button {
+                                accompaniment.searchOnlineAccompaniment(for: track)
+                            } label: {
+                                if accompaniment.isSearchingOnline {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Label("搜索伴奏", systemImage: "magnifyingglass")
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(Theme.accent)
+                            .controlSize(.small)
+                            .disabled(accompaniment.isSearchingOnline)
+                        }
+
+                        if accompaniment.onlineSearchedTrackID == track.id && !accompaniment.isSearchingOnline && accompaniment.onlineCandidates.isEmpty {
+                            Text("暂未在当前平台搜到明确的官方伴奏，可尝试下方「本地 AI 分轨」或切换其他平台搜索。")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+
+                        ForEach(accompaniment.onlineCandidates) { cand in
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(cand.track.name)
+                                            .font(Theme.Typography.trackTitle)
+                                            .lineLimit(1)
+                                        Text(cand.confidenceBadge)
+                                            .font(Theme.Typography.badge)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Theme.accent.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Theme.accent)
+                                    }
+                                    Text("\(cand.track.artistNames) · \(cand.matchReason)")
+                                        .font(Theme.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("播放伴奏") {
+                                    StemMixerPlayer.shared.stop()
+                                    accompaniment.playOnlineAccompaniment(cand, for: track)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
+                // Path 2: Optional Local CoreML AI Stem Separation
+                studioCard {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("方式二：本地 AI 人声与乐器分轨（可选）")
+                                    .font(Theme.Typography.cardTitle)
+                                Text("离线 CoreML 分轨，默认关闭不占内存；分离后支持原唱/伴奏/纯人声/跟唱与多轨调音")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("模型管理") {
+                                showModelManager = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+
+                        switch accompaniment.separationPhase {
+                        case .idle:
+                            let method = SeparationSettings.method
+                            if method != .local {
+                                HStack {
+                                    Label("当前通道：\(method.label)", systemImage: "cloud.fill")
+                                        .font(Theme.Typography.caption)
+                                        .foregroundStyle(.blue)
+                                    Spacer()
+                                    Button("开始 AI 分轨") {
+                                        accompaniment.startLocalAISeparation(for: track)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Theme.accent)
+                                    .controlSize(.small)
+                                }
+                            } else if let model = stemModels.activeInstalledModel {
+                                HStack {
+                                    Label("已就绪：\(model.name)", systemImage: "checkmark.seal.fill")
+                                        .font(Theme.Typography.caption)
+                                        .foregroundStyle(.green)
+                                    Spacer()
+                                    Button("开始 AI 分轨") {
+                                        accompaniment.startLocalAISeparation(for: track)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(Theme.accent)
+                                    .controlSize(.small)
+                                }
+                            } else {
+                                HStack {
+                                    Text("尚未启用或下载本地 AI 模型，点击「模型管理」按需下载（支持 6 连接镜像加速）或切换云端分轨通道。")
+                                        .font(Theme.Typography.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                            }
+
+                        case .running(let progress, let status):
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text(status)
+                                        .font(Theme.Typography.caption)
+                                    Spacer()
+                                    Text("\(Int(progress * 100))%")
+                                        .font(Theme.Typography.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    Button("取消") {
+                                        accompaniment.cancelLocalAISeparation()
+                                    }
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(Theme.accent)
+                                    .buttonStyle(.plain)
+                                }
+                                ProgressView(value: progress)
+                                    .tint(Theme.accent)
+                            }
+
+                        case .ready:
+                            VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                                HStack {
+                                    Label("本地 AI 分轨已缓存（离线可用）", systemImage: "sparkles")
+                                        .font(Theme.Typography.caption.weight(.medium))
+                                        .foregroundStyle(.green)
+                                    Spacer()
+                                    if stemMixer.isLoaded {
+                                        Button("切回主播放") {
+                                            accompaniment.stopSeparatedStemsAndReturnToMainPlayer()
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                    } else {
+                                        Button("进入分轨播放") {
+                                            accompaniment.activateSeparatedStemsPlayback(mode: .accompaniment)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(Theme.accent)
+                                        .controlSize(.small)
+                                    }
+                                }
+
+                                if stemMixer.isLoaded {
+                                    Picker("听歌模式", selection: $stemMixer.mode) {
+                                        ForEach(StemListeningMode.allCases) { m in
+                                            Text(m.rawValue).tag(m)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+
+                                    HStack(spacing: 12) {
+                                        Button {
+                                            stemMixer.togglePlayPause()
+                                        } label: {
+                                            Image(systemName: stemMixer.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                                .font(.system(size: 28))
+                                                .foregroundStyle(Theme.accent)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Slider(
+                                            value: Binding(
+                                                get: { stemMixer.currentTime },
+                                                set: { stemMixer.seek(to: $0) }
+                                            ),
+                                            in: 0...max(stemMixer.duration, 1)
+                                        )
+                                        .tint(Theme.accent)
+
+                                        Text(formatClock(stemMixer.currentTime))
+                                            .font(Theme.Typography.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+
+                                    studioSliderRow(title: "人声轨", valueText: "\(Int(stemMixer.vocalsVolume * 100))%",
+                                                    value: Binding(get: { Double(stemMixer.vocalsVolume) }, set: { stemMixer.vocalsVolume = Float($0) }),
+                                                    range: 0...1.2)
+                                    if stemMixer.hasFourStems {
+                                        studioSliderRow(title: "鼓组轨", valueText: "\(Int(stemMixer.drumsVolume * 100))%",
+                                                        value: Binding(get: { Double(stemMixer.drumsVolume) }, set: { stemMixer.drumsVolume = Float($0) }),
+                                                        range: 0...1.2)
+                                        studioSliderRow(title: "贝斯轨", valueText: "\(Int(stemMixer.bassVolume * 100))%",
+                                                        value: Binding(get: { Double(stemMixer.bassVolume) }, set: { stemMixer.bassVolume = Float($0) }),
+                                                        range: 0...1.2)
+                                        studioSliderRow(title: "其他乐器", valueText: "\(Int(stemMixer.otherVolume * 100))%",
+                                                        value: Binding(get: { Double(stemMixer.otherVolume) }, set: { stemMixer.otherVolume = Float($0) }),
+                                                        range: 0...1.2)
+                                    } else {
+                                        studioSliderRow(title: "伴奏轨", valueText: "\(Int(stemMixer.accompanimentVolume * 100))%",
+                                                        value: Binding(get: { Double(stemMixer.accompanimentVolume) }, set: { stemMixer.accompanimentVolume = Float($0) }),
+                                                        range: 0...1.2)
+                                    }
+                                }
+                            }
+
+                        case .failed(let message):
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(message)
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.orange)
+                                Button("重试分轨") {
+                                    accompaniment.startLocalAISeparation(for: track)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+
+                // Transparent DSP Center-Vocal Reduction Fallback (Clearly Labeled)
+                studioCard {
+                    VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+                        studioSliderRow(
+                            title: "实时中置人声减弱（纯 DSP 应急，非 AI 分轨）",
+                            valueText: studio.tuning.dspVocalSuppression < 0.01 ? "关闭" : "\(Int(studio.tuning.dspVocalSuppression * 100))%",
+                            value: $studio.tuning.dspVocalSuppression,
+                            range: 0...1
+                        )
+                        Text("仅在无在线伴奏且未下载 AI 模型时作为辅助参考，效果取决于原曲立体声混音；如需真正纯伴奏请优先使用上方两种方式。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                EmptyStateView(icon: "music.mic", title: "请先播放一首歌曲")
+                    .frame(minHeight: 240)
             }
         }
     }

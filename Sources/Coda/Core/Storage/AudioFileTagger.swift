@@ -16,7 +16,12 @@ struct AudioTagMetadata: Sendable {
 
     init(track: Track, artworkData: Data?) {
         self.title = track.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let joinedArtists = track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artistList = track.artists
+            .map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let joinedArtists = artistList.isEmpty
+            ? track.artistNames.trimmingCharacters(in: .whitespacesAndNewlines)
+            : artistList.joined(separator: " / ")
         self.artist = joinedArtists
         self.album = track.album.name.trimmingCharacters(in: .whitespacesAndNewlines)
         self.albumArtist = joinedArtists
@@ -34,12 +39,10 @@ struct AudioTagMetadata: Sendable {
 /// Embeds standard track tags and front-cover artwork directly into downloaded
 /// `.mp3` (ID3v2.3 UTF-16 + APIC), `.flac` (Vorbis Comment + PICTURE), and
 /// `.m4a` (iTunes ilst passthrough) files. Always writes to a temporary file
-/// and verifies before replacing the staging file (full validation for MP3/M4A
-/// with a descriptor; lightweight container and first-frame decode check for
-/// FLAC); any unrecognized container quirk leaves the original audio intact.
+/// and verifies full PCM decode before replacing the staging file; any
+/// unrecognized container quirk leaves the verified untagged audio intact.
 enum AudioFileTagger {
     private static let log = Logger(subsystem: "wow.caicai.coda", category: "audio-tagger")
-    private static let maxArtworkDimension = 2048
 
     private struct NormalizedArtwork {
         let data: Data
@@ -63,10 +66,6 @@ enum AudioFileTagger {
         }
     }
 
-    static func supportsEmbeddedMetadata(for url: URL) -> Bool {
-        ["mp3", "flac", "m4a"].contains(url.pathExtension.lowercased())
-    }
-
     /// Returns the new file byte count when tagging succeeds, or `nil` if the
     /// original untagged file was kept unchanged.
     static func embedIfSupported(
@@ -75,52 +74,25 @@ enum AudioFileTagger {
         metadata: AudioTagMetadata
     ) async -> Int64? {
         guard metadata.hasAnyMetadata else { return nil }
-        return await runRewrite(at: url, descriptor: descriptor, metadata: metadata,
-                                context: "\(descriptor.identity.format.rawValue) track \(descriptor.identity.trackID)")
-    }
-
-    /// Embeds tags and front-cover artwork directly into a standalone local `.mp3`, `.flac`, or `.m4a` file.
-    /// Returns the new byte count on success, or `nil` when the container is unsupported or verification fails.
-    static func embedIfSupported(at url: URL, metadata: AudioTagMetadata) async -> Int64? {
-        guard metadata.hasAnyMetadata else { return nil }
-        return await runRewrite(at: url, descriptor: nil, metadata: metadata,
-                                context: "local file \(url.lastPathComponent)")
-    }
-
-    /// Strips embedded tags and artwork from a standalone local `.mp3`, `.flac`, or `.m4a` file.
-    /// Returns the new byte count on success, or `nil` when the container is unsupported or verification fails.
-    static func stripMetadataIfSupported(at url: URL) async -> Int64? {
-        await runRewrite(at: url, descriptor: nil, metadata: nil,
-                         context: "strip local file \(url.lastPathComponent)")
-    }
-
-    private static func runRewrite(
-        at url: URL,
-        descriptor: OfflineAudioDescriptor?,
-        metadata: AudioTagMetadata?,
-        context: String
-    ) async -> Int64? {
-        await Task.detached(priority: .utility) {
+        return await Task.detached(priority: .utility) {
             do {
-                return try await rewrite(at: url, descriptor: descriptor, metadata: metadata)
+                return try await embed(at: url, descriptor: descriptor, metadata: metadata)
             } catch {
-                log.error("Failed to rewrite tags for \(context, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                log.error("Failed to embed tags for \(descriptor.identity.format.rawValue, privacy: .public) track \(descriptor.identity.trackID): \(error.localizedDescription, privacy: .public)")
                 return nil
             }
         }.value
     }
 
-    private static func rewrite(
+    private static func embed(
         at url: URL,
-        descriptor: OfflineAudioDescriptor?,
-        metadata: AudioTagMetadata?
+        descriptor: OfflineAudioDescriptor,
+        metadata: AudioTagMetadata
     ) async throws -> Int64? {
-        let fallback = descriptor?.identity.format ?? fallbackFormat(for: url)
-        let kind = try detectContainer(at: url, fallbackFormat: fallback)
-        let artwork = metadata?.artworkData.flatMap(normalizeArtwork)
-        // Leading dot keeps the staging file hidden from directory enumerators while staying on the same volume for atomic replace.
+        let kind = try detectContainer(at: url, fallbackFormat: descriptor.identity.format)
+        let artwork = metadata.artworkData.flatMap(normalizeArtwork)
         let tempURL = url.deletingLastPathComponent()
-            .appendingPathComponent(".coda-tag-\(UUID().uuidString).\(kind.fileExtension)")
+            .appendingPathComponent("tagging-\(UUID().uuidString).\(kind.fileExtension)")
         defer {
             if FileManager.default.fileExists(atPath: tempURL.path) {
                 try? FileManager.default.removeItem(at: tempURL)
@@ -129,11 +101,7 @@ enum AudioFileTagger {
 
         switch kind {
         case .mp3:
-            if let metadata {
-                try writeID3v23(from: url, to: tempURL, metadata: metadata, artwork: artwork)
-            } else {
-                try stripID3(from: url, to: tempURL)
-            }
+            try writeID3v23(from: url, to: tempURL, metadata: metadata, artwork: artwork)
         case .flac:
             try writeFLAC(from: url, to: tempURL, metadata: metadata, artwork: artwork)
         case .m4a:
@@ -145,54 +113,27 @@ enum AudioFileTagger {
             return nil
         }
 
-        if let descriptor, kind != .flac {
+        if kind == .flac {
+            // Original audio frames were already fully PCM-verified before tagging,
+            // and `writeFLAC` copies those frames verbatim. Verify the rewritten
+            // FLAC container opens and decodes cleanly without re-decoding the whole file.
+            try verifyTaggedFLAC(at: tempURL)
+        } else {
             try OfflineAudioValidator.validate(
                 url: tempURL,
                 descriptor: descriptor,
                 expectedByteCount: newSize,
                 skipsTransportMD5: true
             )
-        } else {
-            try verifyTaggedFLAC(at: tempURL)
         }
 
         _ = try FileManager.default.replaceItemAt(url, withItemAt: tempURL)
         return newSize
     }
 
-    private static func fallbackFormat(for url: URL) -> OfflineAudioFormat? {
-        switch url.pathExtension.lowercased() {
-        case "mp3": return .mp3
-        case "flac": return .flac
-        case "m4a", "mp4", "alac": return .m4a
-        default: return nil
-        }
-    }
-
-    private static func stripID3(from inputURL: URL, to outputURL: URL) throws {
-        let reader = try FileHandle(forReadingFrom: inputURL)
-        defer { try? reader.close() }
-        let fileEnd = try reader.seekToEnd()
-        let audioOffset = (try skipLeadingID3Headers(in: reader)) ?? 0
-        var audioEnd = fileEnd
-        // Strip trailing 128-byte ID3v1 tag if present ("TAG").
-        if fileEnd >= audioOffset + 128 {
-            try reader.seek(toOffset: fileEnd - 128)
-            if let marker = try reader.read(upToCount: 3), [UInt8](marker) == [0x54, 0x41, 0x47] {
-                audioEnd = fileEnd - 128
-            }
-        }
-        guard audioOffset < audioEnd else { throw OfflineAudioError.invalidAudio }
-        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
-        let writer = try FileHandle(forWritingTo: outputURL)
-        defer { try? writer.close() }
-        try copyStream(from: reader, startOffset: audioOffset, endOffset: audioEnd, to: writer)
-        try writer.synchronize()
-    }
-
     // MARK: - Container & Artwork Inspection
 
-    private static func detectContainer(at url: URL, fallbackFormat: OfflineAudioFormat?) throws -> ContainerKind {
+    private static func detectContainer(at url: URL, fallbackFormat: OfflineAudioFormat) throws -> ContainerKind {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
         let prefix = try handle.read(upToCount: 16) ?? Data()
@@ -243,9 +184,8 @@ enum AudioFileTagger {
         return skippedAny ? offset : nil
     }
 
-    /// Preserves original JPEG/PNG bytes without lossy re-encoding when within
-    /// `maxArtworkDimension`, and downsamples or converts oversized / WebP / HEIC
-    /// responses to universally compatible JPEG capped at `maxArtworkDimension`.
+    /// Preserves original JPEG/PNG bytes without lossy re-encoding, and converts
+    /// WebP/HEIC responses to universally compatible JPEG.
     private static func normalizeArtwork(_ raw: Data) -> NormalizedArtwork? {
         guard !raw.isEmpty, raw.count <= 12 * 1024 * 1024,
               let source = CGImageSourceCreateWithData(raw as CFData, nil),
@@ -255,10 +195,9 @@ enum AudioFileTagger {
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let propWidth = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let propHeight = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-        let withinDimensionLimit = propWidth > 0 && propHeight > 0 && max(propWidth, propHeight) <= maxArtworkDimension
 
         let prefix = [UInt8](raw.prefix(8))
-        if withinDimensionLimit, prefix.count >= 3, prefix[0] == 0xFF, prefix[1] == 0xD8, prefix[2] == 0xFF {
+        if prefix.count >= 3, prefix[0] == 0xFF, prefix[1] == 0xD8, prefix[2] == 0xFF {
             return NormalizedArtwork(
                 data: raw,
                 mimeType: "image/jpeg",
@@ -267,8 +206,7 @@ enum AudioFileTagger {
                 height: max(0, propHeight)
             )
         }
-        if withinDimensionLimit,
-           prefix.count >= 8,
+        if prefix.count >= 8,
            prefix[0] == 0x89, prefix[1] == 0x50, prefix[2] == 0x4E, prefix[3] == 0x47,
            prefix[4] == 0x0D, prefix[5] == 0x0A, prefix[6] == 0x1A, prefix[7] == 0x0A {
             return NormalizedArtwork(
@@ -280,15 +218,7 @@ enum AudioFileTagger {
             )
         }
 
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxArtworkDimension,
-            kCGImageSourceShouldCacheImmediately: false
-        ]
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary) else {
-            return nil
-        }
+        guard let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         let encoded = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(
             encoded,
@@ -401,7 +331,7 @@ enum AudioFileTagger {
     private static func writeFLAC(
         from inputURL: URL,
         to outputURL: URL,
-        metadata: AudioTagMetadata?,
+        metadata: AudioTagMetadata,
         artwork: NormalizedArtwork?
     ) throws {
         let reader = try FileHandle(forReadingFrom: inputURL)
@@ -422,7 +352,7 @@ enum AudioFileTagger {
         var reachedLast = false
 
         let newPictureBody = artwork.flatMap(buildFLACPictureBlock).flatMap { $0.count <= 0xFF_FFFF ? $0 : nil }
-        let keptTypes: Set<UInt8> = (metadata == nil || newPictureBody != nil) ? [0, 2, 3, 5] : [0, 2, 3, 5, 6]
+        let keptTypes: Set<UInt8> = newPictureBody != nil ? [0, 2, 3, 5] : [0, 2, 3, 5, 6]
 
         while cursor + 4 <= fileEnd, !reachedLast {
             try reader.seek(toOffset: cursor)
@@ -456,11 +386,9 @@ enum AudioFileTagger {
         }
 
         var outputBlocks = keptBlocks
-        if let metadata {
-            let vorbisBody = buildVorbisCommentBlock(metadata: metadata)
-            if vorbisBody.count <= 0xFF_FFFF {
-                outputBlocks.append((type: 4, body: vorbisBody))
-            }
+        let vorbisBody = buildVorbisCommentBlock(metadata: metadata)
+        if vorbisBody.count <= 0xFF_FFFF {
+            outputBlocks.append((type: 4, body: vorbisBody))
         }
         if let newPictureBody {
             outputBlocks.append((type: 6, body: newPictureBody))
@@ -488,8 +416,6 @@ enum AudioFileTagger {
         try writer.synchronize()
     }
 
-    /// Lightweight sanity check after rewriting FLAC metadata blocks: verifies
-    /// only that the first audio buffer/sample frame decodes (not a full PCM decode).
     private static func verifyTaggedFLAC(at url: URL) throws {
         if let audio = try? AVAudioFile(forReading: url),
            audio.processingFormat.sampleRate > 0,
@@ -590,7 +516,7 @@ enum AudioFileTagger {
     private static func writeM4A(
         from inputURL: URL,
         to outputURL: URL,
-        metadata: AudioTagMetadata?,
+        metadata: AudioTagMetadata,
         artwork: NormalizedArtwork?
     ) async throws {
         let asset = AVURLAsset(url: inputURL)
@@ -599,26 +525,24 @@ enum AudioFileTagger {
         }
 
         var items: [AVMetadataItem] = []
-        if let metadata {
-            if !metadata.title.isEmpty {
-                items.append(makeITunesStringItem(.iTunesMetadataSongName, value: metadata.title))
-            }
-            if !metadata.artist.isEmpty {
-                items.append(makeITunesStringItem(.iTunesMetadataArtist, value: metadata.artist))
-            }
-            if !metadata.album.isEmpty {
-                items.append(makeITunesStringItem(.iTunesMetadataAlbum, value: metadata.album))
-            }
-            if !metadata.albumArtist.isEmpty {
-                items.append(makeITunesStringItem(.iTunesMetadataAlbumArtist, value: metadata.albumArtist))
-            }
-            if let artwork {
-                let cover = AVMutableMetadataItem()
-                cover.identifier = .iTunesMetadataCoverArt
-                cover.value = artwork.data as NSData
-                cover.dataType = (artwork.isPNG ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
-                items.append(cover)
-            }
+        if !metadata.title.isEmpty {
+            items.append(makeITunesStringItem(.iTunesMetadataSongName, value: metadata.title))
+        }
+        if !metadata.artist.isEmpty {
+            items.append(makeITunesStringItem(.iTunesMetadataArtist, value: metadata.artist))
+        }
+        if !metadata.album.isEmpty {
+            items.append(makeITunesStringItem(.iTunesMetadataAlbum, value: metadata.album))
+        }
+        if !metadata.albumArtist.isEmpty {
+            items.append(makeITunesStringItem(.iTunesMetadataAlbumArtist, value: metadata.albumArtist))
+        }
+        if let artwork {
+            let cover = AVMutableMetadataItem()
+            cover.identifier = .iTunesMetadataCoverArt
+            cover.value = artwork.data as NSData
+            cover.dataType = (artwork.isPNG ? kCMMetadataBaseDataType_PNG : kCMMetadataBaseDataType_JPEG) as String
+            items.append(cover)
         }
 
         session.metadata = items

@@ -23,18 +23,23 @@ struct AppAboutInfo {
         developer = value("CodaDeveloperName") ?? Self.repositoryOwner(repository)
     }
 
-    static let upstreamRepository = "Wow-CaiCai/Coda"
-
     var repositoryURL: URL? { URL(string: "https://github.com/\(repository)") }
-    var upstreamURL: URL? { URL(string: "https://github.com/\(Self.upstreamRepository)") }
     var issuesURL: URL? { repositoryURL?.appendingPathComponent("issues") }
     var releasesURL: URL? { repositoryURL?.appendingPathComponent("releases") }
-    /// Invite link of the project's Telegram community group.
-    var communityURL: URL? { URL(string: "https://t.me/+pn4N_e-CBCZiMTc9") }
     /// Forked builds hide the unconfigured GitHub Pages URL.
     var websiteURL: URL? { nil }
 
-    func fileURL(_ path: String) -> URL? { URL(string: "https://github.com/\(repository)/blob/main/\(path)") }
+    static let customAccountHandle = "qiangnanbie"
+    static let customRepositorySlug = "qiangnanbie/Coda-Public"
+    static let fixedGitHubWatermark = "GitHub:\(customAccountHandle)"
+    static let customEditionBadge = "南离 Studio 开源版"
+    var developerWithCustomAccount: String { "\(developer) · \(Self.customAccountHandle)" }
+    var customWebsiteURL: URL? { URL(string: "https://github.com/\(Self.customAccountHandle)") }
+    var customRepositoryURL: URL? { URL(string: "https://github.com/\(Self.customRepositorySlug)") }
+    var customIssuesURL: URL? { URL(string: "https://github.com/\(Self.customRepositorySlug)/issues") }
+    var customReleasesURL: URL? { URL(string: "https://github.com/\(Self.customRepositorySlug)/releases") }
+
+    func fileURL(_ path: String) -> URL? { URL(string: "https://github.com/\(Self.customRepositorySlug)/blob/main/\(path)") }
 
     static func pagesURL(for repository: String) -> URL? {
         let parts = repository.split(separator: "/")

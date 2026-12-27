@@ -44,33 +44,16 @@ private struct PageFormStyleModifier: ViewModifier {
     func body(content: Content) -> some View {
         #if os(iOS)
         if UIDevice.current.userInterfaceIdiom == .pad {
-            softTopScrollEdge(
-                content
-                    .formStyle(.grouped)
-                    .scrollContentBackground(.hidden)
-            )
+            content
+                .formStyle(.grouped)
+                .scrollContentBackground(.hidden)
         } else {
-            softTopScrollEdge(content.formStyle(.grouped))
+            content.formStyle(.grouped)
         }
         #else
         content.formStyle(PageGroupedFormStyle())
         #endif
     }
-
-    #if os(iOS)
-    @ViewBuilder
-    private func softTopScrollEdge<V: View>(_ view: V) -> some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            view.scrollEdgeEffectStyle(.soft, for: .top)
-        } else {
-            view
-        }
-        #else
-        view
-        #endif
-    }
-    #endif
 }
 
 #if os(macOS)

@@ -11,11 +11,11 @@ struct NowPlayingPortraitArtwork: View {
     let image: PlatformImage?
     let isArtworkPage: Bool
     let isPlaying: Bool
+    var rippleTransition: RippleCoverTransition? = nil
 
     @State private var bounceScale: CGFloat = 1
 
     var body: some View {
-        let cornerRadius: CGFloat = isArtworkPage ? 12 : 5
         // The rectangle sets the (square) bounds; the cover fills it from an
         // overlay so non-square artwork is center-cropped instead of growing
         // the view past the frame the parent assigned.
@@ -31,17 +31,16 @@ struct NowPlayingPortraitArtwork: View {
                         .foregroundStyle(.white.opacity(0.3))
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-            .background {
-                // Cast shadow from a solid vector shape instead of the clipped
-                // 1536px image so CoreAnimation skips per-frame offscreen alpha shadow passes.
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(.black.opacity(image != nil && shadowOpacity > 0 ? 1 : 0))
-                    .padding(0.5)
-                    .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
+            .overlay {
+                if let rippleTransition {
+                    RippleCoverTransitionView(transition: rippleTransition)
+                        .allowsHitTesting(false)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .scaleEffect(bounceScale)
+        .shadow(color: .black.opacity(shadowOpacity), radius: shadowRadius, y: shadowOffset)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isPlaying)
         .task(id: shouldBounce) { await animateBounce() }
         .onChange(of: reduceMotion) { reduced in

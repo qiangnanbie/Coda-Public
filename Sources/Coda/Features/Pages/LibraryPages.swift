@@ -34,7 +34,6 @@ private struct RecentsList: View {
     @State private var showSearch = false
     @AppStorage("sort.recentSongs") private var sort: MusicLibrarySort = .original
     @State private var confirmsClear = false
-    @State private var isSavingCached = false
     private var trackLayout = MusicLibraryTrackLayout()
     private let player = PlayerService.shared
 
@@ -50,8 +49,8 @@ private struct RecentsList: View {
     private var usesCloudHistory: Bool { provider?.supports(.recentPlays) == true }
     private var records: [RecentSongPlayRecord] {
         guard let provider else {
-            // "本地" shows cached or downloaded songs played on this device.
-            return local.records.filter { downloads.isAvailableOffline(trackID: $0.song.id) }
+            // "本地" shows only cached songs played on this device.
+            return local.records.filter { downloads.cachedTrackIDs.contains($0.song.id) }
         }
         if usesCloudHistory { return resource.value }
         return local.records.filter { $0.song.provider == provider }
@@ -74,32 +73,6 @@ private struct RecentsList: View {
     var body: some View {
         let allSongs = records.map(\.song)
         let displayed = displayedRecords
-        let cachedUnsavedCount: Int = {
-            var seen = Set<Int>()
-            var count = 0
-            for song in allSongs where seen.insert(song.id).inserted {
-                if downloads.cachedTrackIDs.contains(song.id) && !downloads.downloadedTrackIDs.contains(song.id) {
-                    count += 1
-                }
-            }
-            return count
-        }()
-        let downloadConfig = MusicLibraryDownloadConfig(
-            owner: provider.map { "recents:\($0.rawValue)" } ?? "recents:local",
-            name: provider.map { String(localized: "最近播放 · \($0.name)") } ?? String(localized: "最近播放"),
-            enabled: !allSongs.isEmpty && !isLoading,
-            allowsRedownloadWhenComplete: true
-        )
-        let saveCachedAction: () -> Void = {
-            guard !isSavingCached else { return }
-            isSavingCached = true
-            let targets = allSongs
-            Task {
-                defer { isSavingCached = false }
-                await downloads.saveCachedTracksToDownloads(targets)
-            }
-        }
-        let clearAction: (() -> Void)? = !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil
         SongCollectionSplitPage {
             // A platform still loading keeps its header, so another can be chosen.
             if provider == nil && isLoading && records.isEmpty {
@@ -109,17 +82,9 @@ private struct RecentsList: View {
                                    tracks: allSongs,
                                    subtitle: provider?.name ?? String(localized: "本地"),
                                    filter: $filter, sort: $sort,
-                                   downloadCollection: downloadConfig,
-                                   saveCached: saveCachedAction,
-                                   saveCachedCount: cachedUnsavedCount,
-                                   isSavingCached: isSavingCached,
                                    historySource: $selection, historyProviders: providers,
-                                   movesMoreToTopBarOnPhone: true,
-                                   clear: clearAction,
-                                   showSearch: $showSearch,
-                                   onShufflePlay: {
-                                       player.playShuffled(tracks: displayed.map(\.song), source: .none, context: .recents)
-                                   }) {
+                                   clear: !usesCloudHistory && !records.isEmpty ? { confirmsClear = true } : nil,
+                                   showSearch: $showSearch) {
                     player.play(tracks: displayed.map(\.song), source: .none, context: .recents)
                 }
             }
@@ -153,7 +118,6 @@ private struct RecentsList: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
         .environment(\.trackVersions, platforms)
@@ -166,29 +130,6 @@ private struct RecentsList: View {
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
         .modifier(DetailSearchOverlayModifier(enabled: trackLayout.phoneLayout.isEnabled, isPresented: $showSearch, text: $filter, prompt: String(localized: "搜索歌曲")))
-        .toolbar {
-            if trackLayout.phoneLayout.isEnabled && !(provider == nil && isLoading && records.isEmpty) {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        MusicLibraryMoreMenuItems(
-                            tracks: allSongs,
-                            sort: $sort,
-                            downloadCollection: downloadConfig,
-                            saveCached: saveCachedAction,
-                            saveCachedCount: cachedUnsavedCount,
-                            isSavingCached: isSavingCached,
-                            clear: clearAction,
-                            showSearch: $showSearch
-                        )
-                    } label: {
-                        Image(systemName: "ellipsis")
-                    }
-                    .tint(.primary)
-                    .accessibilityLabel("更多操作")
-                    .accessibilityIdentifier("recentsMoreActions")
-                }
-            }
-        }
         #endif
         .panelRefresh(key: "recents:\(provider?.rawValue ?? "local"):\(userID)") { await load(force: $0) }
         .alert(provider.map { "清空\($0.name)本地播放记录？" } ?? "清空本地播放记录？", isPresented: $confirmsClear) {
@@ -201,8 +142,8 @@ private struct RecentsList: View {
                 }
             }
             Button("仅清空未缓存记录") {
-                local.clearUncached(provider: provider, keeping: downloads.cachedTrackIDs.union(downloads.downloadedTrackIDs))
-                ToastCenter.shared.show(String(localized: "已保留已缓存和已下载歌曲的播放记录"))
+                local.clearUncached(provider: provider, keeping: downloads.cachedTrackIDs)
+                ToastCenter.shared.show(String(localized: "已保留已缓存歌曲的播放记录"))
             }
             Button("取消", role: .cancel) {}
         } message: { Text("是否同时删除本地歌曲缓存？若不删除缓存，已缓存歌曲的播放记录将保留。") }
@@ -218,13 +159,11 @@ private struct RecentsList: View {
             _ = await (history, cache)
             return
         }
-        async let cache: Void = downloads.refreshCachedTracks()
         await resource.load(lifetime: 60, force: force) {
             try await MusicProviderContext.scope(provider) {
                 try await MusicLibrary.recentSongs(limit: provider.descriptor.recentPlaysLimit)
             }
         }
-        _ = await cache
     }
 }
 
@@ -382,7 +321,6 @@ private struct CloudList: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, trackLayout.phoneLayout.isEnabled)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, trackLayout.phoneLayout.isEnabled)
         .ignoresSafeArea(edges: trackLayout.phoneLayout.isEnabled ? .top : [])
         #endif
         .environment(\.trackVersions, platforms)

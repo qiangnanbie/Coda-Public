@@ -6,7 +6,7 @@ import SwiftUI
 struct PlayerActionBarSettingsPage: View {
     var showsDoneButton = false
     @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var settings = SettingsManager.shared
 
     private var enabledItems: [PlayerActionBarItem] {
         settings.playerActionBarItems
@@ -56,7 +56,25 @@ struct PlayerActionBarSettingsPage: View {
                     Text("可添加的实用小功能（\(availableItems.count) 项）")
                 }
 
-                Section("重置") {
+                Section("快捷方案与重置") {
+                    Button {
+                        settings.playerActionBarItems = PlayerActionBarItem.defaultItems
+                        ToastCenter.shared.show("已切换为经典默认功能栏（6 项）")
+                    } label: {
+                        Label("经典完整版（高潮 / Folia / 车载 / 评论 / 队列 / 歌词）", systemImage: "sparkles")
+                    }
+                    Button {
+                        settings.playerActionBarItems = [.audioStudio, .sleepTimer, .queue, .lyrics]
+                        ToastCenter.shared.show("已切换为极简纯净功能栏（4 项）")
+                    } label: {
+                        Label("极简纯净版（音效 / 定时 / 队列 / 歌词）", systemImage: "circle.grid.2x2")
+                    }
+                    Button {
+                        settings.playerActionBarItems = [.chorus, .audioStudio, .karaoke, .abLoop, .playbackSpeed, .queue, .lyrics]
+                        ToastCenter.shared.show("已切换为发烧调音 / K 歌功能栏（7 项）")
+                    } label: {
+                        Label("发烧调音与 K 歌版（高潮 / 音效 / K 歌 / A-B 循环 / 倍速）", systemImage: "slider.horizontal.3")
+                    }
                     Button(role: .destructive) {
                         settings.resetPlayerActionBarItems()
                         ToastCenter.shared.show("已恢复默认功能栏布局")
@@ -90,7 +108,7 @@ struct PlayerActionBarSettingsPage: View {
         .toolbar {
             if showsDoneButton {
                 #if os(iOS)
-                ToolbarItem(placement: .navigationBarLeading) {
+                ToolbarItem(placement: .topBarLeading) {
                     Button("关闭") { dismiss() }
                 }
                 #endif
@@ -120,14 +138,27 @@ struct PlayerActionBarSettingsPage: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(enabledItems) { item in
-                            Image(systemName: item.systemImage)
-                                .font(.system(size: 15, weight: .semibold))
-                                .foregroundStyle(item == .audioStudio ? Theme.accent : .white.opacity(0.88))
-                                .frame(width: 34, height: 34)
-                                .background(
-                                    (item == .lyrics ? Color.white.opacity(0.18) : Color.white.opacity(0.08)),
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
+                            Group {
+                                if item == .mv {
+                                    Text("MV")
+                                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                                        .foregroundStyle(.white.opacity(0.88))
+                                        .frame(width: 34, height: 34)
+                                        .background(
+                                            Color.white.opacity(0.08),
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                } else {
+                                    Image(systemName: item.systemImage)
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(item == .chorus ? Theme.accent : .white.opacity(0.88))
+                                        .frame(width: 34, height: 34)
+                                        .background(
+                                            (item == .lyrics ? Color.white.opacity(0.18) : Color.white.opacity(0.08)),
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                }
+                            }
                         }
                     }
                 }
@@ -151,11 +182,19 @@ struct PlayerActionBarSettingsPage: View {
 
     private func enabledRow(_ item: PlayerActionBarItem, index: Int) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: item.systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Theme.accent)
-                .frame(width: 30, height: 30)
-                .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if item == .mv {
+                Text("MV")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                Image(systemName: item.systemImage)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Theme.accent)
+                    .frame(width: 30, height: 30)
+                    .background(Theme.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
@@ -213,11 +252,19 @@ struct PlayerActionBarSettingsPage: View {
 
     private func availableRow(_ item: PlayerActionBarItem) -> some View {
         HStack(spacing: 12) {
-            Image(systemName: item.systemImage)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 30, height: 30)
-                .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            if item == .mv {
+                Text("MV")
+                    .font(.system(size: 12, weight: .bold, design: .rounded))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else {
+                Image(systemName: item.systemImage)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)

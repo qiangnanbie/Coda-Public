@@ -1,8 +1,5 @@
 import SwiftUI
 import Combine
-#if os(macOS)
-import AppKit
-#endif
 
 enum TrackRowStyle {
     /// Artwork + album column (playlists, search, daily).
@@ -24,7 +21,7 @@ enum RecommendationContext {
 
 /// Song rows need playback identity and indicator state, never the playback clock.
 @MainActor
-private final class TrackRowPlaybackState: ObservableObject {
+final class TrackRowPlaybackState: ObservableObject {
     struct Snapshot: Equatable {
         var trackID: Int?
         var isPlaying: Bool
@@ -47,48 +44,6 @@ private final class TrackRowPlaybackState: ObservableObject {
         .map { Snapshot(trackID: $0.0, isPlaying: $0.1, showNowPlaying: $0.2) }
         .removeDuplicates()
         .sink { [weak self] in self?.snapshot = $0 }
-    }
-}
-
-/// Per-row playback filter so only the 1–2 rows whose playing/indicator status
-/// actually changed invalidate on track skips, play/pause, or opening Now Playing.
-@MainActor
-private final class TrackRowPlaybackController: ObservableObject {
-    private var trackID: Int = 0
-    private var versionIDs: [Int] = []
-    private(set) var isCurrent = false
-    private(set) var isPlaying = false
-    private(set) var isAnimating = false
-    private var subscription: AnyCancellable?
-
-    func bind(trackID: Int, versionIDs: [Int]) {
-        let changed = self.trackID != trackID || self.versionIDs != versionIDs
-        if changed {
-            self.trackID = trackID
-            self.versionIDs = versionIDs
-            apply(TrackRowPlaybackState.shared.snapshot, notify: false)
-        }
-        if subscription == nil {
-            apply(TrackRowPlaybackState.shared.snapshot, notify: false)
-            subscription = TrackRowPlaybackState.shared.$snapshot
-                .dropFirst()
-                .sink { [weak self] snapshot in
-                    self?.apply(snapshot, notify: true)
-                }
-        }
-    }
-
-    private func apply(_ snapshot: TrackRowPlaybackState.Snapshot, notify: Bool) {
-        let nextCurrent = snapshot.trackID.map { $0 == trackID || versionIDs.contains($0) } ?? false
-        let nextPlaying = nextCurrent && snapshot.isPlaying
-        let nextAnimating = nextPlaying && !snapshot.showNowPlaying
-        guard nextCurrent != isCurrent || nextPlaying != isPlaying || nextAnimating != isAnimating else {
-            return
-        }
-        if notify { objectWillChange.send() }
-        isCurrent = nextCurrent
-        isPlaying = nextPlaying
-        isAnimating = nextAnimating
     }
 }
 
@@ -153,11 +108,10 @@ struct TrackRow: View {
     var onRemoved: (() -> Void)?
     var onRecommendationReduced: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
-    var onUnlike: ((Track) -> Void)?
     let onPlay: () -> Void
 
     private let player = PlayerService.shared
-    @StateObject private var rowPlayback = TrackRowPlaybackController()
+    @ObservedObject private var playback = TrackRowPlaybackState.shared
     @Environment(\.openDestination) private var openDestination
     @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
@@ -189,13 +143,11 @@ struct TrackRow: View {
          showsMoreMenu: Bool = false, omittedArtistName: String? = nil,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
-         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil,
-         onUnlike: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
+         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
         self.chartGrowthRatio = chartGrowthRatio
         self.chartRank = chartRank
         self.previousChartRank = previousChartRank
         self.onDeleteFromCloud = onDeleteFromCloud
-        self.onUnlike = onUnlike
         self.track = track
         self.index = index
         self.style = style
@@ -216,7 +168,10 @@ struct TrackRow: View {
     }
 
     private var versions: [AggregateSearch.Hit<Track>] { trackVersions[track.id] ?? [] }
-    private var isCurrent: Bool { rowPlayback.isCurrent }
+    private var isCurrent: Bool {
+        guard let playing = playback.snapshot.trackID else { return false }
+        return playing == track.id || versions.contains { $0.item.id == playing }
+    }
     private var isHovering: Bool { hoveredTrackID == track.id }
     private var isReducingRecommendation: Bool { reducingRecommendationIDs.contains(track.id) }
     private var hasOfflineVersion: Bool {
@@ -252,14 +207,13 @@ struct TrackRow: View {
     private var displaysAlbumSubtitle: Bool {
         guard showsAlbumSubtitle, !track.album.name.isEmpty else { return false }
         #if os(iOS)
-        return horizontalSizeClass == .regular
+        return horizontalSizeClass == .regular || !SettingsManager.shared.compactIPhoneTrackSubtitle
         #else
         return true
         #endif
     }
 
     var body: some View {
-        let _ = rowPlayback.bind(trackID: track.id, versionIDs: versions.map(\.item.id))
         HStack(spacing: Theme.Spacing.control) {
             if !hidesLeadingIndex {
                 leadingIndicator
@@ -282,7 +236,6 @@ struct TrackRow: View {
                             Text("\(track.artistNames)\(!isCompact && style == .likedMusic ? " · " : " - ")\(track.album.name)")
                                 .font(Theme.Typography.secondary)
                                 .foregroundStyle(.secondary)
-                                .detailVibrantSecondary()
                                 .lineLimit(1)
                         } else {
                             artistLinks
@@ -363,7 +316,8 @@ struct TrackRow: View {
             playSelectedTrack()
         }
         #endif
-        .contextMenu { TrackRowContextMenuContent(payload: menuPayload).tint(.primary) }
+        .contextMenu { contextMenuItems.tint(.primary) }
+        .overlay { TrackLocateHighlightOverlay(trackID: track.id) }
         .disabled(needsNetwork)
         .allowsHitTesting(!needsNetwork)
         .onChange(of: needsNetwork) { offlineBlocked in
@@ -435,7 +389,7 @@ struct TrackRow: View {
     @ViewBuilder
     private var artworkImage: some View {
         if isCompact {
-            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(128), animated: false)
+            CachedAsyncImage(url: track.album.picUrl?.resizedImageURL(160), animated: false)
                 .frame(width: artworkSize, height: artworkSize)
                 .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.small, style: .continuous))
         } else {
@@ -451,7 +405,6 @@ struct TrackRow: View {
         Text(track.artistNames)
             .font(Theme.Typography.secondary)
             .foregroundStyle(.secondary)
-            .detailVibrantSecondary()
             .lineLimit(1)
         #else
         if track.artists.count == 1, let artist = track.artists.first, artist.id != 0, !artist.name.isEmpty {
@@ -511,9 +464,9 @@ struct TrackRow: View {
     private var leadingIndicator: some View {
         ZStack {
             if isCurrent && !highlightsTopRanks {
-                PlayingIndicator(animating: rowPlayback.isAnimating)
+                PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
                     .foregroundStyle(Theme.accent)
-                    .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
+                    .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
             } else if isHovering, isPlayable, !highlightsTopRanks {
                 Button(action: onPlay) {
                     Image(systemName: "play.fill")
@@ -522,11 +475,9 @@ struct TrackRow: View {
                 }
                 .buttonStyle(.pressable)
             } else {
-                let isTopRank = highlightsTopRanks && index <= 3
                 Text(String(index))
                     .font(style == .albumTrack ? Theme.Typography.secondary.monospacedDigit() : .system(size: 12).monospacedDigit())
-                    .foregroundStyle(isTopRank ? AnyShapeStyle(Color.red) : (style == .likedMusic || style == .albumTrack ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
-                    .detailVibrantSecondary(!isTopRank)
+                    .foregroundStyle(highlightsTopRanks && index <= 3 ? AnyShapeStyle(Color.red) : (style == .likedMusic || style == .albumTrack ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary)))
             }
         }
         .frame(width: 28)
@@ -546,24 +497,11 @@ struct TrackRow: View {
     private var likeAndDuration: some View {
         HStack(spacing: 8) {
             #if os(macOS)
-            if isHovering || isCurrent {
-                Button {
-                    if isCurrent {
-                        PlayerService.shared.togglePlayPause()
-                    } else {
-                        onPlay()
-                    }
-                } label: {
-                    Image(systemName: rowPlayback.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(isCurrent ? Theme.accent : Color.secondary)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(rowPlayback.isPlaying ? "暂停" : "播放")
-                .help(rowPlayback.isPlaying ? "暂停" : "播放")
-            }
+            // A saved track already keeps the button visible through its own state.
+            TrackDownloadButton(track: track, state: downloadState, isVisible: isHovering)
+                // Keep download confirmation and in-flight button state bound
+                // to their original song without replacing the whole row.
+                .id(track.id)
             if !showsMoreMenu && showsLikeButton {
                 TrackRowFavoriteIcon(track: track)
             }
@@ -583,9 +521,9 @@ struct TrackRow: View {
             if let chartRank {
                 ZStack(alignment: .center) {
                     if isCurrent {
-                        PlayingIndicator(animating: rowPlayback.isAnimating)
+                        PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
                             .foregroundStyle(Theme.accent)
-                            .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
+                            .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
                     } else {
                         VStack(alignment: .center, spacing: 3) {
                             Text(String(chartRank))
@@ -598,9 +536,9 @@ struct TrackRow: View {
                 .frame(width: Self.chartRankColumnWidth, alignment: .center)
             } else if showsMoreMenu {
                 if isCurrent && style != .albumTrack {
-                    PlayingIndicator(animating: rowPlayback.isAnimating)
+                    PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
                         .foregroundStyle(Theme.accent)
-                        .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
+                        .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
                 }
                 if showsLikeButton {
                     TrackRowFavoriteIcon(track: track)
@@ -617,14 +555,13 @@ struct TrackRow: View {
                     Text(Formatters.duration(track.duration))
                         .font(Theme.Typography.caption.monospacedDigit())
                         .foregroundStyle(!isCompact && style == .likedMusic ? .secondary : .tertiary)
-                        .detailVibrantSecondary()
                         .frame(maxWidth: .infinity, alignment: .trailing)
                         .opacity(isCompact && isCurrent ? 0 : 1)
                         .accessibilityHidden(isCompact && isCurrent)
                     if isCompact && isCurrent {
-                        PlayingIndicator(animating: rowPlayback.isAnimating)
+                        PlayingIndicator(animating: playback.snapshot.isPlaying && !playback.snapshot.showNowPlaying)
                             .foregroundStyle(Theme.accent)
-                            .accessibilityLabel(rowPlayback.isPlaying ? "正在播放" : "已暂停")
+                            .accessibilityLabel(playback.snapshot.isPlaying ? "正在播放" : "已暂停")
                     }
                 }
                 .frame(width: Self.durationColumnWidth)
@@ -647,58 +584,9 @@ struct TrackRow: View {
         }
     }
 
-    private var menuPayload: TrackRowMenuPayload {
-        TrackRowMenuPayload(
-            track: track,
-            versions: versions,
-            needsNetwork: needsNetwork,
-            isPlayable: isPlayable,
-            removableFromPlaylistID: removableFromPlaylistID,
-            isReducingRecommendation: isReducingRecommendation,
-            openDestination: openDestination,
-            onPlay: onPlay,
-            onRemoved: onRemoved,
-            onDeleteFromCloud: onDeleteFromCloud,
-            onUnlike: onUnlike,
-            onReduceRecommendation: onRecommendationReduced.map { handler in
-                {
-                    guard !isReducingRecommendation else { return }
-                    let trackID = track.id
-                    reducingRecommendationIDs.insert(trackID)
-                    Task {
-                        defer { reducingRecommendationIDs.remove(trackID) }
-                        do {
-                            let replacement = try await MusicLibrary.dislikeRecommendedSong(id: track.id)
-                            handler(replacement)
-                            ToastCenter.shared.show(String(localized: "已减少推荐"))
-                        } catch {
-                            ToastCenter.shared.show(error.localizedDescription)
-                        }
-                    }
-                }
-            }
-        )
-    }
-
-    @ViewBuilder
     private var moreMenuButton: some View {
-        #if os(macOS)
-        // Build the macOS row menu lazily as a native NSMenu on click so hundreds
-        // of visible/scrolled TrackRows never instantiate eager SwiftUI Menu trees.
-        Button {
-            TrackRowMacMenu.present(payload: menuPayload)
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-                .frame(width: 32, height: 32)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("更多操作")
-        #else
         Menu {
-            TrackRowContextMenuContent(payload: menuPayload)
+            contextMenuItems
         } label: {
             Image(systemName: "ellipsis")
                 .font(.system(size: 15, weight: .medium))
@@ -706,10 +594,15 @@ struct TrackRow: View {
                 .frame(width: 32, height: 32)
                 .contentShape(Rectangle())
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #else
         .buttonStyle(.plain)
         .tint(.primary)
-        .accessibilityLabel("更多操作")
         #endif
+        .accessibilityLabel("更多操作")
     }
 
     @ViewBuilder
@@ -751,46 +644,31 @@ struct TrackRow: View {
                 .accessibilityLabel("暂无排名变化数据")
         }
     }
-}
 
-private struct TrackRowMenuPayload {
-    let track: Track
-    let versions: [AggregateSearch.Hit<Track>]
-    let needsNetwork: Bool
-    let isPlayable: Bool
-    let removableFromPlaylistID: Int?
-    let isReducingRecommendation: Bool
-    let openDestination: OpenDestinationAction
-    let onPlay: () -> Void
-    let onRemoved: (() -> Void)?
-    let onDeleteFromCloud: ((Track) -> Void)?
-    let onUnlike: ((Track) -> Void)?
-    let onReduceRecommendation: (() -> Void)?
-}
-
-/// Extracted from `TrackRow` so SwiftUI keeps a tiny nominal type in
-/// `.contextMenu` and only builds the 14-item menu hierarchy on demand.
-private struct TrackRowContextMenuContent: View {
-    let payload: TrackRowMenuPayload
-
-    var body: some View {
-        let track = payload.track
+    @ViewBuilder
+    private var contextMenuItems: some View {
         let account = AccountStore.shared
-        let player = PlayerService.shared
-        Button { payload.onPlay() } label: {
+        Button { onPlay() } label: {
             Label("播放", systemImage: "play")
         }
-        .disabled(payload.needsNetwork || !payload.isPlayable)
+        .disabled(needsNetwork || !isPlayable)
         TrackDownloadActions(track: track, showsIcons: true)
+        if SettingsManager.shared.enhancedFeaturesEnabled && SettingsManager.shared.mvFeatureEnabled {
+            Button {
+                MusicVideoPresentationController.shared.open(for: track)
+            } label: {
+                Label("播放 MV", systemImage: "film")
+            }
+        }
         Button {
             player.addToPlayNext(track)
         } label: {
             Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
-        .disabled(payload.needsNetwork || !payload.isPlayable)
-        if payload.versions.count > 1 {
+        .disabled(needsNetwork || !isPlayable)
+        if versions.count > 1 {
             Menu {
-                ForEach(payload.versions, id: \.provider) { version in
+                ForEach(versions, id: \.provider) { version in
                     Button(version.provider.name) { player.play(tracks: [version.item], source: .none) }
                 }
             } label: {
@@ -800,7 +678,7 @@ private struct TrackRowContextMenuContent: View {
         Divider()
         if account.provider(for: track).descriptor.offersSongRelatedPage {
             Button {
-                payload.openDestination(.qqBrowse(.songRelated(track.id)))
+                openDestination(.qqBrowse(.songRelated(track.id)))
             } label: {
                 Label("歌曲相关内容", systemImage: "sparkles")
             }
@@ -813,28 +691,19 @@ private struct TrackRowContextMenuContent: View {
                 Label("收藏…", systemImage: "text.badge.plus")
             }
         }
-        if let onDeleteFromCloud = payload.onDeleteFromCloud {
+        if let onDeleteFromCloud {
             Button(role: .destructive) {
                 onDeleteFromCloud(track)
             } label: {
                 Label("从云盘中删除", systemImage: "trash")
             }
         }
-        #if os(iOS)
-        if let onUnlike = payload.onUnlike, trackProvider.supportsFavoriteChanges {
-            Button(role: .destructive) {
-                onUnlike(track)
-            } label: {
-                Label(String(localized: "移除\(trackProvider.name)喜欢"), systemImage: "heart.slash")
-            }
-        }
-        #endif
-        if let pid = payload.removableFromPlaylistID {
+        if let pid = removableFromPlaylistID {
             Button(role: .destructive) {
                 Task {
                     do {
                         try await MusicLibrary.playlistTracks(op: "del", playlistID: pid, trackIDs: [track.id])
-                        payload.onRemoved?()
+                        onRemoved?()
                         ToastCenter.shared.show(String(localized: "已从歌单中删除"))
                     } catch {
                         ToastCenter.shared.show(error.localizedDescription)
@@ -845,17 +714,31 @@ private struct TrackRowContextMenuContent: View {
             }
         }
         #if os(macOS)
-        if !account.isLiked(track.id), let onReduce = payload.onReduceRecommendation {
-            Button(role: .destructive, action: onReduce) {
+        if !account.isLiked(track.id), let onRecommendationReduced {
+            Button(role: .destructive) {
+                guard !isReducingRecommendation else { return }
+                let trackID = track.id
+                reducingRecommendationIDs.insert(trackID)
+                Task {
+                    defer { reducingRecommendationIDs.remove(trackID) }
+                    do {
+                        let replacement = try await MusicLibrary.dislikeRecommendedSong(id: track.id)
+                        onRecommendationReduced(replacement)
+                        ToastCenter.shared.show(String(localized: "已减少推荐"))
+                    } catch {
+                        ToastCenter.shared.show(error.localizedDescription)
+                    }
+                }
+            } label: {
                 Label(String(localized: "减少推荐"), systemImage: "hand.thumbsdown")
             }
-            .disabled(payload.isReducingRecommendation)
+            .disabled(isReducingRecommendation)
         }
         #endif
         Divider()
         if track.album.id != 0 {
             Button {
-                payload.openDestination(.album(track.album.id))
+                openDestination(.album(track.album.id))
             } label: {
                 Label("查看专辑", systemImage: "music.note.list")
             }
@@ -863,286 +746,28 @@ private struct TrackRowContextMenuContent: View {
         let validArtists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
         if validArtists.count == 1, let artist = validArtists.first {
             Button {
-                payload.openDestination(.artist(artist.id))
+                openDestination(.artist(artist.id))
             } label: {
                 Label("查看歌手", systemImage: "music.mic")
             }
         } else if !validArtists.isEmpty {
             Menu {
                 ForEach(validArtists) { artist in
-                    Button {
-                        payload.openDestination(.artist(artist.id))
-                    } label: {
-                        #if os(iOS)
-                        Label(artist.name, systemImage: "music.mic")
-                        #else
-                        Text(artist.name)
-                        #endif
-                    }
+                    Button(artist.name) { openDestination(.artist(artist.id)) }
                 }
             } label: {
                 Label("查看歌手", systemImage: "music.mic")
             }
         }
-        if LocalImportedMusic.shared.isLocalImport(track.id) {
-            Divider()
-            LocalImportedTrackMenuItems(track: track)
-        } else {
-            #if os(macOS)
-            Divider()
-            Button {
-                Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
-                ToastCenter.shared.show(String(localized: "链接已复制"))
-            } label: {
-                Label("复制链接", systemImage: "link")
-            }
-            #endif
+        Divider()
+        Button {
+            Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
+            ToastCenter.shared.show(String(localized: "链接已复制"))
+        } label: {
+            Label("复制链接", systemImage: "link")
         }
     }
 }
-
-#if os(macOS)
-/// On-demand native `NSMenu` for macOS track-row `...` buttons: zero permanent
-/// SwiftUI menu nodes or closures retained per row.
-@MainActor
-private enum TrackRowMacMenu {
-    private final class ActionItem: NSMenuItem {
-        private let handler: () -> Void
-
-        init(title: String, systemImage: String? = nil, enabled: Bool = true, handler: @escaping () -> Void) {
-            self.handler = handler
-            super.init(title: title, action: #selector(invoke), keyEquivalent: "")
-            self.target = self
-            self.isEnabled = enabled
-            if let systemImage {
-                self.image = NSImage(systemSymbolName: systemImage, accessibilityDescription: nil)
-            }
-        }
-
-        @available(*, unavailable)
-        required init(coder: NSCoder) { fatalError("init(coder:) is not used") }
-
-        @objc private func invoke() {
-            handler()
-        }
-    }
-
-    static func present(payload: TrackRowMenuPayload) {
-        let menu = buildMenu(for: payload)
-        if let event = NSApp.currentEvent,
-           let window = event.window ?? NSApp.keyWindow,
-           let contentView = window.contentView {
-            let point = contentView.convert(event.locationInWindow, from: nil)
-            let dy: CGFloat = contentView.isFlipped ? 6 : -6
-            menu.popUp(positioning: nil, at: NSPoint(x: point.x, y: point.y + dy), in: contentView)
-        } else if let window = NSApp.keyWindow, let contentView = window.contentView {
-            let mouse = window.convertPoint(fromScreen: NSEvent.mouseLocation)
-            let point = contentView.convert(mouse, from: nil)
-            menu.popUp(positioning: nil, at: point, in: contentView)
-        }
-    }
-
-    private static func buildMenu(for payload: TrackRowMenuPayload) -> NSMenu {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
-        let track = payload.track
-        let account = AccountStore.shared
-        let player = PlayerService.shared
-        let canPlay = !payload.needsNetwork && payload.isPlayable
-
-        menu.addItem(ActionItem(title: String(localized: "播放"), systemImage: "play", enabled: canPlay) {
-            payload.onPlay()
-        })
-
-        appendDownloadItems(to: menu, track: track, openDestination: payload.openDestination)
-
-        menu.addItem(ActionItem(title: String(localized: "下一首播放"),
-                                systemImage: "text.line.first.and.arrowtriangle.forward",
-                                enabled: canPlay) {
-            player.addToPlayNext(track)
-        })
-
-        if payload.versions.count > 1 {
-            let sub = NSMenu()
-            sub.autoenablesItems = false
-            for version in payload.versions {
-                sub.addItem(ActionItem(title: version.provider.name) {
-                    player.play(tracks: [version.item], source: .none)
-                })
-            }
-            let item = NSMenuItem(title: String(localized: "播放平台"), action: nil, keyEquivalent: "")
-            item.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: nil)
-            item.submenu = sub
-            menu.addItem(item)
-        }
-
-        menu.addItem(.separator())
-
-        let trackProvider = account.provider(for: track)
-        if trackProvider.descriptor.offersSongRelatedPage {
-            menu.addItem(ActionItem(title: String(localized: "歌曲相关内容"), systemImage: "sparkles") {
-                payload.openDestination(.qqBrowse(.songRelated(track.id)))
-            })
-        }
-        if trackProvider.supportsFavoriteChanges || trackProvider.supports(.playlistTrackAddition) {
-            menu.addItem(ActionItem(title: String(localized: "收藏…"), systemImage: "text.badge.plus") {
-                AddToPlaylistPresenter.shared.track = track
-            })
-        }
-        if let onDeleteFromCloud = payload.onDeleteFromCloud {
-            menu.addItem(ActionItem(title: String(localized: "从云盘中删除"), systemImage: "trash") {
-                onDeleteFromCloud(track)
-            })
-        }
-        if let pid = payload.removableFromPlaylistID {
-            menu.addItem(ActionItem(title: String(localized: "从歌单中删除"), systemImage: "trash") {
-                Task {
-                    do {
-                        try await MusicLibrary.playlistTracks(op: "del", playlistID: pid, trackIDs: [track.id])
-                        payload.onRemoved?()
-                        ToastCenter.shared.show(String(localized: "已从歌单中删除"))
-                    } catch {
-                        ToastCenter.shared.show(error.localizedDescription)
-                    }
-                }
-            })
-        }
-        if !account.isLiked(track.id), let onReduce = payload.onReduceRecommendation {
-            menu.addItem(ActionItem(title: String(localized: "减少推荐"),
-                                    systemImage: "hand.thumbsdown",
-                                    enabled: !payload.isReducingRecommendation,
-                                    handler: onReduce))
-        }
-
-        menu.addItem(.separator())
-
-        if track.album.id != 0 {
-            menu.addItem(ActionItem(title: String(localized: "查看专辑"), systemImage: "music.note.list") {
-                payload.openDestination(.album(track.album.id))
-            })
-        }
-        let validArtists = track.artists.filter { $0.id != 0 && !$0.name.isEmpty }
-        if validArtists.count == 1, let artist = validArtists.first {
-            menu.addItem(ActionItem(title: String(localized: "查看歌手"), systemImage: "music.mic") {
-                payload.openDestination(.artist(artist.id))
-            })
-        } else if !validArtists.isEmpty {
-            let sub = NSMenu()
-            sub.autoenablesItems = false
-            for artist in validArtists {
-                sub.addItem(ActionItem(title: artist.name) {
-                    payload.openDestination(.artist(artist.id))
-                })
-            }
-            let item = NSMenuItem(title: String(localized: "查看歌手"), action: nil, keyEquivalent: "")
-            item.image = NSImage(systemSymbolName: "music.mic", accessibilityDescription: nil)
-            item.submenu = sub
-            menu.addItem(item)
-        }
-
-        menu.addItem(.separator())
-
-        if LocalImportedMusic.shared.isLocalImport(track.id) {
-            let local = LocalImportedMusic.shared
-            let isBusy = local.busyTrackIDs.contains(track.id)
-            menu.addItem(ActionItem(
-                title: isBusy ? String(localized: "正在处理…") : String(localized: "匹配媒体信息"),
-                systemImage: "wand.and.stars",
-                enabled: !isBusy
-            ) {
-                local.matchMetadata(for: track.id)
-            })
-            menu.addItem(ActionItem(title: String(localized: "移除媒体信息"), systemImage: "tag.slash", enabled: !isBusy) {
-                local.stripMetadata(for: track.id)
-            })
-            menu.addItem(ActionItem(title: String(localized: "重命名文件"), systemImage: "pencil", enabled: !isBusy) {
-                local.presentRenameAlert(for: track.id)
-            })
-            menu.addItem(ActionItem(title: String(localized: "移除文件"), systemImage: "trash", enabled: !isBusy) {
-                Task {
-                    let removed = await DownloadManager.shared.deleteLocalAudio(trackIDs: [track.id])
-                    ToastCenter.shared.show(removed ? String(localized: "已移除本地文件") : String(localized: "移除文件失败"))
-                }
-            })
-        } else {
-            menu.addItem(ActionItem(title: String(localized: "复制链接"), systemImage: "link") {
-                Platform.copyToPasteboard(string: "https://music.163.com/#/song?id=\(track.id)")
-                ToastCenter.shared.show(String(localized: "链接已复制"))
-            })
-        }
-
-        return menu
-    }
-
-    private static func appendDownloadItems(
-        to menu: NSMenu,
-        track: Track,
-        openDestination: OpenDestinationAction
-    ) {
-        guard !LocalImportedMusic.shared.isLocalImport(track.id),
-              track.platformSong?.kugou?.cloud == nil else { return }
-        let downloads = DownloadManager.shared
-        let state = downloads.trackState(for: track.id)
-        let activeStatuses: [DownloadStatus] = [.queued, .resolving, .downloading, .verifying, .waitingNetwork]
-
-        if state.isDownloaded {
-            let sub = NSMenu()
-            sub.autoenablesItems = false
-            if let jobID = state.jobID, let status = state.status, activeStatuses.contains(status) {
-                if status != .verifying {
-                    sub.addItem(ActionItem(title: String(localized: "暂停下载"), systemImage: "pause") {
-                        Task { await downloads.pause(jobID) }
-                    })
-                }
-                sub.addItem(ActionItem(title: String(localized: "取消下载"), systemImage: "xmark") {
-                    Task { await downloads.cancel(jobID) }
-                })
-                sub.addItem(.separator())
-            }
-            sub.addItem(ActionItem(title: String(localized: "下载其他音质"), systemImage: "arrow.down.circle") {
-                MeteredDownloadCenter.shared.chooseSource(for: track)
-            })
-            sub.addItem(ActionItem(title: String(localized: "查看下载"), systemImage: "arrow.down.circle.fill") {
-                openDestination(.downloaded)
-            })
-            sub.addItem(.separator())
-            if state.downloadedAssets.count > 1 {
-                for asset in state.downloadedAssets {
-                    let title = String(localized: "移除\(asset.displayQuality)（\(asset.formattedSize)）")
-                    sub.addItem(ActionItem(title: title, systemImage: "trash") {
-                        Task { await downloads.deleteLocalAudio(assetID: asset.id, trackID: track.id) }
-                    })
-                }
-            } else {
-                sub.addItem(ActionItem(title: String(localized: "移除下载"), systemImage: "trash") {
-                    Task { await downloads.deleteLocalAudio(trackID: track.id) }
-                })
-            }
-            let item = NSMenuItem(title: String(localized: "下载…"), action: nil, keyEquivalent: "")
-            item.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: nil)
-            item.submenu = sub
-            menu.addItem(item)
-        } else if let jobID = state.jobID, let status = state.status, activeStatuses.contains(status) {
-            if status != .verifying {
-                menu.addItem(ActionItem(title: String(localized: "暂停下载"), systemImage: "pause") {
-                    Task { await downloads.pause(jobID) }
-                })
-            }
-            menu.addItem(ActionItem(title: String(localized: "取消下载"), systemImage: "xmark") {
-                Task { await downloads.cancel(jobID) }
-            })
-        } else if state.jobID != nil, let status = state.status, status.canResume {
-            menu.addItem(ActionItem(title: String(localized: "查看下载"), systemImage: "arrow.down.circle") {
-                openDestination(.downloaded)
-            })
-        } else {
-            menu.addItem(ActionItem(title: String(localized: "下载…"), systemImage: "arrow.down.circle") {
-                MeteredDownloadCenter.shared.chooseSource(for: track)
-            })
-        }
-    }
-}
-#endif
 
 /// Observes `AccountStore` only for rows that actually display the favorite icon,
 /// so shelves with `showsLikeButton == false` never rebuild on library refreshes.
@@ -1178,7 +803,6 @@ struct PlayingIndicator: View {
     var animating: Bool
     var color: Color
     @Environment(\.isMainTabVisible) private var isMainTabVisible
-    @Environment(\.tabVisibility) private var tabVisibility
 
     init(animating: Bool, color: Color = Theme.accent) {
         self.animating = animating
@@ -1186,7 +810,7 @@ struct PlayingIndicator: View {
     }
 
     var body: some View {
-        SpectrumBars(animating: animating && isMainTabVisible, color: color, tabVisibility: tabVisibility)
+        SpectrumBars(animating: animating && isMainTabVisible, color: color)
             .frame(width: SpectrumBarsView.width, height: SpectrumBarsView.maxHeight)
     }
 }
@@ -1195,26 +819,24 @@ struct PlayingIndicator: View {
 private struct SpectrumBars: NSViewRepresentable {
     var animating: Bool
     let color: Color
-    let tabVisibility: TabVisibility?
     func makeNSView(context: Context) -> SpectrumBarsView { SpectrumBarsView(color: color) }
     func updateNSView(_ view: SpectrumBarsView, context: Context) {
-        view.update(animating: animating, tabVisibility: tabVisibility)
+        view.animating = animating
     }
     static func dismantleNSView(_ view: SpectrumBarsView, coordinator: ()) {
-        view.update(animating: false, tabVisibility: nil)
+        view.animating = false
     }
 }
 #else
 private struct SpectrumBars: UIViewRepresentable {
     var animating: Bool
     let color: Color
-    let tabVisibility: TabVisibility?
     func makeUIView(context: Context) -> SpectrumBarsView { SpectrumBarsView(color: color) }
     func updateUIView(_ view: SpectrumBarsView, context: Context) {
-        view.update(animating: animating, tabVisibility: tabVisibility)
+        view.animating = animating
     }
     static func dismantleUIView(_ view: SpectrumBarsView, coordinator: ()) {
-        view.update(animating: false, tabVisibility: nil)
+        view.animating = false
     }
 }
 #endif
@@ -1232,14 +854,8 @@ final class SpectrumBarsView: PlatformView {
     private var timer: Timer?
     private var startedAt = CACurrentMediaTime()
     private let spectrumConsumerID = UUID()
-    private var isConsumerActive = false
-    private var tabVisibility: TabVisibility?
-    private var tabObserver: AnyCancellable?
-    private var isTabVisible: Bool { tabVisibility?.isVisible.value ?? true }
     #if os(macOS)
     private var visibilityObserver: AnyCancellable?
-    private var nowPlayingObserver: AnyCancellable?
-    private var windowObservers: [NSObjectProtocol] = []
     #else
     private var backgroundObservers: [NSObjectProtocol] = []
     #endif
@@ -1251,40 +867,13 @@ final class SpectrumBarsView: PlatformView {
         }
     }
 
-    func update(animating: Bool, tabVisibility: TabVisibility?) {
-        var needsSync = false
-        if tabVisibility !== self.tabVisibility {
-            self.tabVisibility = tabVisibility
-            tabObserver = tabVisibility?.isVisible.dropFirst().sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.syncTimerState() }
-            }
-            needsSync = true
-        }
-        if animating != self.animating {
-            self.animating = animating
-            needsSync = false
-        }
-        if needsSync {
-            syncTimerState()
-        }
-    }
-
     init(color: Color = Theme.accent) {
         super.init(frame: CGRect(x: 0, y: 0, width: Self.width, height: Self.maxHeight))
         #if os(macOS)
         wantsLayer = true
         visibilityObserver = MainWindowVisibility.shared.$isVisible
             .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.syncTimerState() }
-            }
-        nowPlayingObserver = PlayerChromeState.shared.$showNowPlaying
-            .removeDuplicates()
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
-                MainActor.assumeIsolated { self?.syncTimerState() }
-            }
+            .sink { [weak self] _ in self?.syncTimerState() }
         #else
         let center = NotificationCenter.default
         backgroundObservers = [
@@ -1305,74 +894,15 @@ final class SpectrumBarsView: PlatformView {
     deinit {
         timer?.invalidate()
         AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
+        #if os(iOS)
         let center = NotificationCenter.default
-        #if os(macOS)
-        for observer in windowObservers { center.removeObserver(observer) }
-        #else
         for observer in backgroundObservers { center.removeObserver(observer) }
         #endif
     }
 
     #if os(macOS)
-    private func refreshMacObservers() {
-        let center = NotificationCenter.default
-        for observer in windowObservers { center.removeObserver(observer) }
-        windowObservers.removeAll()
-        guard let window else { return }
-        for name in [
-            NSWindow.didChangeOcclusionStateNotification,
-            NSWindow.didMiniaturizeNotification,
-            NSWindow.didDeminiaturizeNotification,
-            NSWindow.didResizeNotification
-        ] {
-            windowObservers.append(center.addObserver(
-                forName: name,
-                object: window,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.syncTimerState() }
-            })
-        }
-        var ancestor = superview
-        while let view = ancestor {
-            if let scroll = view as? NSScrollView {
-                let clip = scroll.contentView
-                clip.postsBoundsChangedNotifications = true
-                windowObservers.append(center.addObserver(
-                    forName: NSView.boundsDidChangeNotification,
-                    object: clip,
-                    queue: .main
-                ) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.syncTimerState() }
-                })
-            }
-            ancestor = view.superview
-        }
-    }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        refreshMacObservers()
-        syncTimerState()
-        if window != nil {
-            // Re-check once after SwiftUI finishes positioning the hosting subtree
-            // inside its enclosing scroll view so newly attached rows never stay
-            // stuck in an empty initial visibleRect.
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.window != nil else { return }
-                self.refreshMacObservers()
-                self.syncTimerState()
-            }
-        }
-    }
-
-    override func viewDidHide() {
-        super.viewDidHide()
-        syncTimerState()
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
         syncTimerState()
     }
     #else
@@ -1384,22 +914,12 @@ final class SpectrumBarsView: PlatformView {
 
     private func syncTimerState() {
         #if os(macOS)
-        let coveredByNowPlaying = tabVisibility != nil && PlayerChromeState.shared.showNowPlaying
-        let windowVisible = window.map {
-            $0.isVisible && !$0.isMiniaturized && $0.occlusionState.contains(.visible)
-        } ?? false
-        let onScreen = !isHiddenOrHasHiddenAncestor && !bounds.isEmpty && !visibleRect.isEmpty
-        let visible = windowVisible && MainWindowVisibility.shared.isVisible
-            && isTabVisible && !coveredByNowPlaying && onScreen
+        let visible = window != nil && MainWindowVisibility.shared.isVisible
         #else
-        let visible = window != nil && UIApplication.shared.applicationState != .background && isTabVisible
+        let visible = window != nil && UIApplication.shared.applicationState != .background
         #endif
-        let shouldRun = animating && visible
-        if shouldRun != isConsumerActive {
-            isConsumerActive = shouldRun
-            AudioSpectrum.setConsumer(spectrumConsumerID, active: shouldRun)
-        }
-        if shouldRun {
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: animating && visible)
+        if animating && visible {
             start()
         } else {
             stop()
@@ -1429,7 +949,6 @@ final class SpectrumBarsView: PlatformView {
     override func layout() {
         super.layout()
         positionBars()
-        syncTimerState()
     }
     #else
     override func layoutSubviews() {
@@ -1449,6 +968,7 @@ final class SpectrumBarsView: PlatformView {
     private func start() {
         guard timer == nil else { return }
         startedAt = CACurrentMediaTime()
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: true)
         // Common mode so the bars keep moving while a list is being scrolled.
         let timer = Timer(timeInterval: 1.0 / 30, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
@@ -1458,6 +978,7 @@ final class SpectrumBarsView: PlatformView {
     }
 
     private func stop() {
+        AudioSpectrum.setConsumer(spectrumConsumerID, active: false)
         guard timer != nil else { return }
         timer?.invalidate()
         timer = nil
@@ -1470,13 +991,17 @@ final class SpectrumBarsView: PlatformView {
         let live: Bool
         switch spectrum.tapState {
         case .tapped:
-            // Samples may still be a few hundred milliseconds out while the
-            // source buffers. Hold still through that rather than animating,
-            // which reads as a glitch right as a song starts.
-            live = spectrum.isLive
-            guard live else {
-                apply(scaleForAll: Self.minHeight / Self.maxHeight)
-                return
+            if !AudioSpectrum.isSamplingEnabled {
+                live = false
+            } else {
+                // Samples may still be a few hundred milliseconds out while the
+                // source buffers. Hold still through that rather than animating,
+                // which reads as a glitch right as a song starts.
+                live = spectrum.isLive
+                guard live else {
+                    apply(scaleForAll: Self.minHeight / Self.maxHeight)
+                    return
+                }
             }
         case .untappable:
             live = false
@@ -1553,20 +1078,18 @@ struct TrackListView: View {
     var removableFromPlaylistID: Int?
     var onRemoved: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
-    var onUnlike: ((Track) -> Void)?
     var recommendationContext: RecommendationContext?
     var onRecommendationReduced: ((Track, Track) -> Void)?
     var trailingText: ((Track) -> String?)?
     var onLastTrackAppear: (() -> Void)?
+    @Environment(\.isRecommendationSurface) private var isRecommendationSurface
     var selection: Binding<Set<Int>>?
     var layout: Layout = .stack
     var horizontalLayout: HorizontalLayout?
-    var onPlayTrack: (() -> Void)? = nil
 
     // Playback state belongs to TrackRow; the list only starts playback.
     private let player = PlayerService.shared
     var libraryLayout = MusicLibraryTrackLayout()
-    @Environment(\.colorScheme) private var colorScheme
     #if os(iOS)
     private static let bodyFontMetrics = UIFontMetrics(forTextStyle: .body)
     #endif
@@ -1608,8 +1131,7 @@ struct TrackListView: View {
                             // Keep the divider inside the scrolling song grid, away from the header.
                             // Rows are symmetric, so the gap's center is also the visual center.
                             Rectangle()
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.12))
-                                .blendMode(colorScheme == .dark ? .plusLighter : .plusDarker)
+                                .fill(Color.primary.opacity(0.05))
                                 .frame(width: 0.5)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
@@ -1654,6 +1176,7 @@ struct TrackListView: View {
     private func rows(in range: Range<Int>) -> some View {
         ForEach(LazyIndexedRows(tracks: tracks, rowIDs: rowIDs, range: range)) { element in
             row(at: element.index)
+                .id(element.id.custom ?? String(element.id.trackID))
         }
     }
 
@@ -1674,12 +1197,11 @@ struct TrackListView: View {
             onRecommendationReduced: recommendationContext == nil || recommendationHandler == nil
                 ? nil
                 : { replacement in recommendationHandler?(track, replacement) },
-            onDeleteFromCloud: onDeleteFromCloud,
-            onUnlike: onUnlike
+            onDeleteFromCloud: onDeleteFromCloud
         ) {
             player.play(tracks: playbackQueue ?? tracks, source: source, startAt: track,
-                        context: context)
-            onPlayTrack?()
+                        context: context,
+                        isRecommendation: (isRecommendationSurface || recommendationContext != nil) ? true : nil)
         }
         return VStack(spacing: 0) {
             if let selection {

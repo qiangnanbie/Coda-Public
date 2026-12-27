@@ -1,4 +1,3 @@
-import AudioToolbox
 import AVFoundation
 import CoreMedia
 import CryptoKit
@@ -60,22 +59,16 @@ enum OfflineAudioValidator {
         }
         let maxFrames = Int64(audio.processingFormat.sampleRate * 4 * 3600)
         var frames: Int64 = 0
-        var readFailed = false
         while frames < maxFrames {
             do {
                 try audio.read(into: buffer)
             } catch {
-                let reachedEOF = (error as NSError).code == Int(kAudioFileEndOfFileError)
-                    || (audio.length > 0 && frames >= audio.length - Int64(buffer.frameCapacity))
-                if !reachedEOF {
-                    readFailed = true
-                }
                 break
             }
             if buffer.frameLength == 0 { break }
             frames += Int64(buffer.frameLength)
         }
-        guard !readFailed, frames > 0 else { return nil }
+        guard frames > 0 else { return nil }
         return Double(frames) / audio.processingFormat.sampleRate
     }
 
@@ -97,30 +90,26 @@ enum OfflineAudioValidator {
         guard reader.canAdd(output) else { return nil }
         reader.add(output)
         guard reader.startReading() else { return nil }
-        defer { reader.cancelReading() }
 
         var totalSeconds: TimeInterval = 0
         var sampleCount = 0
         while reader.status == .reading {
-            let shouldContinue = autoreleasepool { () -> Bool in
-                guard let sampleBuffer = output.copyNextSampleBuffer() else { return false }
-                sampleCount += 1
-                let bufferDuration = CMSampleBufferGetDuration(sampleBuffer)
-                if bufferDuration.isValid, bufferDuration.isNumeric {
-                    let seconds = CMTimeGetSeconds(bufferDuration)
-                    if seconds.isFinite && seconds > 0 {
-                        totalSeconds += seconds
-                    }
+            guard let sampleBuffer = output.copyNextSampleBuffer() else { break }
+            sampleCount += 1
+            let bufferDuration = CMSampleBufferGetDuration(sampleBuffer)
+            if bufferDuration.isValid, bufferDuration.isNumeric {
+                let seconds = CMTimeGetSeconds(bufferDuration)
+                if seconds.isFinite && seconds > 0 {
+                    totalSeconds += seconds
                 }
-                CMSampleBufferInvalidate(sampleBuffer)
-                return true
             }
-            if !shouldContinue { break }
+            CMSampleBufferInvalidate(sampleBuffer)
         }
-        guard reader.status == .completed, sampleCount > 0 else { return nil }
+        guard sampleCount > 0 else { return nil }
         if totalSeconds > 0 {
             return totalSeconds
         }
+        guard reader.status == .completed else { return nil }
         let assetSeconds = CMTimeGetSeconds(asset.duration)
         return assetSeconds.isFinite && assetSeconds > 0 ? assetSeconds : nil
     }

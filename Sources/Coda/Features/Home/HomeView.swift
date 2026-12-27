@@ -169,20 +169,21 @@ final class HomeViewModel: ObservableObject {
             failedToplistProviders = []
             mixToplists(of: providers)
             if toplists.isEmpty { loadingModules.insert(.toplists) } else { loadingModules.remove(.toplists) }
-            await withTaskGroup(of: (MusicProvider, [ToplistItem]?).self) { group in
+            struct ProviderCharts { let provider: MusicProvider; let charts: [ToplistItem]? }
+            await withTaskGroup(of: ProviderCharts.self) { group in
                 for provider in providers {
                     group.addTask { @MainActor in
-                        (provider, try? await MusicProviderContext.scope(provider) { try await fetch() })
+                        ProviderCharts(provider: provider, charts: try? await MusicProviderContext.scope(provider) { try await fetch() })
                     }
                 }
-                for await (provider, charts) in group {
+                for await item in group {
                     guard refreshGate.accepts(ticket) else { continue }
-                    if let charts {
-                        toplistsByProvider[provider] = Self.leadingFirst(charts)
+                    if let charts = item.charts {
+                        toplistsByProvider[item.provider] = Self.leadingFirst(charts)
                         mixToplists(of: providers)
                         if !toplists.isEmpty { loadingModules.remove(.toplists) }
                     } else {
-                        failed.insert(provider)
+                        failed.insert(item.provider)
                         failedToplistProviders = failed
                     }
                 }
@@ -282,16 +283,6 @@ struct HomeView: View {
 /// be `width`, not `maxWidth`: a horizontal shelf measures its height with no
 /// proposed width, where `maxWidth` reports a wrapping title as one line. The
 /// shelf then came out one line short and clipped cards with two-line titles.
-private struct CoverCardRasterization: ViewModifier {
-    func body(content: Content) -> some View {
-        #if os(iOS)
-        content.drawingGroup()
-        #else
-        content
-        #endif
-    }
-}
-
 private struct CoverCardWidth: ViewModifier {
     let size: CGFloat?
 
@@ -314,8 +305,6 @@ struct CoverCardBody: View {
     var playCount: Int = 0
     var size: CGFloat = Theme.Layout.cardSize
     var cornerRadius: CGFloat = Theme.Radius.cover
-    var titleFont: Font = Theme.Typography.coverCardTitle
-    var titleLineLimit: Int = 1
     var reservesTitleSpace = false
     var badge: MusicProvider?
     /// Shown after the badge, in the same capsule.
@@ -324,57 +313,13 @@ struct CoverCardBody: View {
 
     @State private var isHovering = false
     @Environment(\.flexibleCardWidth) private var flexibleWidth
-    @Environment(\.shelfCardWidth) private var shelfCardWidth
-    #if os(iOS)
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    #endif
-
-    private var isCompactPhone: Bool {
-        #if os(iOS)
-        horizontalSizeClass == .compact
-        #else
-        false
-        #endif
-    }
-
-    private var effectiveSize: CGFloat {
-        isCompactPhone ? (shelfCardWidth ?? size) : size
-    }
-
-    private var effectiveCornerRadius: CGFloat {
-        #if os(iOS)
-        isCompactPhone && shelfCardWidth != nil ? Theme.Radius.shelfCover : cornerRadius
-        #else
-        cornerRadius
-        #endif
-    }
-
-    private var effectiveTitleFont: Font {
-        titleFont
-    }
-
-    private var effectiveTitleLineLimit: Int {
-        #if os(iOS)
-        max(titleLineLimit, 2)
-        #else
-        titleLineLimit
-        #endif
-    }
-
-    private var effectiveReservesSpace: Bool {
-        #if os(iOS)
-        true
-        #else
-        reservesTitleSpace
-        #endif
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.small) {
             artwork
-                .clipShape(RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                         .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
                 )
                 .overlay(alignment: .topTrailing) {
@@ -391,10 +336,9 @@ struct CoverCardBody: View {
                         CoverPlatformMarks(providers: [badge])
                     }
                 }
-                // One bitmap per cover on iOS instead of a masked layer stack.
-                // On macOS, `.drawingGroup()` promotes every kept-alive card into a
-                // dedicated 384×384 (592 KB) dirty IOSurface (~88 MB across 150+ cards).
-                .modifier(CoverCardRasterization())
+                // One bitmap per cover instead of a masked layer stack; the
+                // play control stays outside so it remains a live control.
+                .drawingGroup()
                 .overlay(alignment: .bottomLeading) {
                     if let onPlay, isHovering {
                         PlayOverlayButton(visible: true, action: onPlay)
@@ -404,26 +348,22 @@ struct CoverCardBody: View {
                 }
                 .animation(AppAnimation.spring, value: isHovering)
 
-            VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                Text(title)
-                    .font(effectiveTitleFont)
-                    .lineLimit(effectiveTitleLineLimit, reservesSpace: effectiveReservesSpace)
-                    .truncationMode(.tail)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
-                    .foregroundStyle(.primary)
-                    .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(Theme.Typography.caption)
-                        .lineLimit(1)
-                        .foregroundStyle(.secondary)
-                        .detailVibrantSecondary()
-                        .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
-                }
+            Text(title)
+                .font(Theme.Typography.body.weight(.medium))
+                .lineLimit(2, reservesSpace: reservesTitleSpace)
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(.primary)
+                .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
+            if let subtitle, !subtitle.isEmpty {
+                Text(subtitle)
+                    .font(Theme.Typography.caption)
+                    .lineLimit(1)
+                    .foregroundStyle(.secondary)
+                    .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
             }
         }
-        .modifier(CoverCardWidth(size: flexibleWidth ? nil : effectiveSize))
+        .modifier(CoverCardWidth(size: flexibleWidth ? nil : size))
         .contentShape(Rectangle())
         #if os(macOS)
         .modifier(ConditionalHover(enabled: onPlay != nil) { isHovering = $0 })
@@ -440,7 +380,7 @@ struct CoverCardBody: View {
                 }
         } else {
             PlaylistArtwork(coverURL: coverURL, playlistID: playlistID, animated: false)
-                .frame(width: effectiveSize, height: effectiveSize)
+                .frame(width: size, height: size)
         }
     }
 }
@@ -485,83 +425,15 @@ struct HomeToplistsSection: View {
         chartRowHeight + HomeToplistPreview.headerGap + chartRowHeight * 10 + 9
     }
 
-    /// Up to 4 charts per platform, arranged as horizontally scrollable platform columns on iOS.
-    #if os(iOS)
-    private struct PlatformToplistColumn: Identifiable {
-        let id: String
-        let provider: MusicProvider?
-        let charts: [ToplistItem]
-    }
-
-    private var platformChartColumns: [PlatformToplistColumn] {
-        var order: [MusicProvider] = []
-        var grouped: [MusicProvider: [ToplistItem]] = [:]
-        var unattributed: [ToplistItem] = []
-
-        for chart in model.toplists {
-            if let provider = model.toplistProviders[chart.id] {
-                if grouped[provider] == nil { order.append(provider) }
-                grouped[provider, default: []].append(chart)
-            } else if unattributed.count < 4 {
-                unattributed.append(chart)
-            }
-        }
-
-        if !order.isEmpty {
-            return order.compactMap { provider in
-                guard let all = grouped[provider], !all.isEmpty else { return nil }
-                let charts = Self.featuredCharts(for: provider, from: all)
-                return PlatformToplistColumn(id: provider.rawValue, provider: provider, charts: charts)
-            }
-        }
-        guard !unattributed.isEmpty else { return [] }
-        return [PlatformToplistColumn(id: "default", provider: nil, charts: unattributed)]
-    }
-
-    private static func featuredCharts(for provider: MusicProvider, from charts: [ToplistItem]) -> [ToplistItem] {
-        guard provider == .qq else { return Array(charts.prefix(4)) }
-        let preferredKeywords = ["流行指数", "热歌", "飙升", "新歌"]
-        var picked: [ToplistItem] = []
-        var seen = Set<Int>()
-        for keyword in preferredKeywords {
-            if let match = charts.first(where: { $0.name.contains(keyword) && seen.insert($0.id).inserted }) {
-                picked.append(match)
-            }
-        }
-        for chart in charts where picked.count < 4 {
-            if seen.insert(chart.id).inserted {
-                picked.append(chart)
-            }
-        }
-        return Array(picked.prefix(4))
-    }
-
-    private var compactShelfHeight: CGFloat {
-        let maxRows = platformChartColumns.map(\.charts.count).max() ?? 0
-        guard maxRows > 0 else { return 0 }
-        return CGFloat(maxRows) * SearchToplistCompactRow.coverSize
-            + CGFloat(max(0, maxRows - 1)) * 16
-    }
-    #endif
-
     var body: some View {
-        #if os(iOS)
-        let headerGap: CGFloat = 14
-        #else
-        let headerGap: CGFloat = HomeLayout.headerSpacing
-        #endif
-        VStack(alignment: .leading, spacing: headerGap) {
+        VStack(alignment: .leading, spacing: HomeLayout.headerSpacing) {
             NavigationLink(value: Destination.toplists) {
                 HStack(spacing: Theme.Spacing.small) {
                     Text("排行榜").font(Theme.Typography.sectionTitle.bold())
                     DisclosureChevron()
                 }
                 .foregroundStyle(.primary)
-                #if os(iOS)
-                .padding(.vertical, 2)
-                #else
                 .frame(minHeight: HomeLayout.headerHeight)
-                #endif
                 .contentShape(Rectangle())
             }
             .buttonStyle(.headerPress)
@@ -570,55 +442,10 @@ struct HomeToplistsSection: View {
             .aboveHorizontalScroller()
 
             if model.loadingModules.contains(.toplists) {
-                #if os(iOS)
-                ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 120)
-                #else
                 MusicLibraryLoadingView(rowsPerColumn: 10, scrollsHorizontally: true,
                                         showsHorizontalPanel: false,
                                         horizontalInset: Theme.Layout.trackListInset)
-                #endif
             } else {
-                #if os(iOS)
-                let columns = platformChartColumns
-                GeometryReader { geometry in
-                    let available = geometry.size.width - 2 * contentInset
-                    let peek: CGFloat = phoneLayout.isEnabled && columns.count > 1 ? 52 : 0
-                    let width = Theme.Layout.songShelfColumnWidth(available: available, peek: peek)
-                    HorizontalPagingScrollView(itemCount: columns.count,
-                                               resetKey: columns.map(\.id).joined(separator: ","),
-                                               pageSize: 3,
-                                               horizontalInset: contentInset,
-                                               spacing: 14) { visibleCount in
-                        LazyHStack(alignment: .top, spacing: 14) {
-                            ForEach(columns.prefix(visibleCount)) { column in
-                                VStack(alignment: .leading, spacing: 16) {
-                                    ForEach(column.charts) { chart in
-                                        SearchToplistCompactRow(
-                                            chart: chart,
-                                            provider: column.provider,
-                                            tracks: model.toplistTracks[chart.id],
-                                            failed: model.failedToplistIDs.contains(chart.id),
-                                            onRetry: { Task { await model.retryToplistTracks(id: chart.id) } },
-                                            onOpen: { openDestination(.playlist(chart.id)) },
-                                            onPlay: { track, tracks in
-                                                player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
-                                                            context: .playlist(id: chart.id, name: chart.name))
-                                            }
-                                        )
-                                        .equatable()
-                                        .task { await model.loadToplistTracks(id: chart.id) }
-                                    }
-                                }
-                                .frame(width: width, alignment: .topLeading)
-                            }
-                        }
-                    } placeholder: {
-                        EmptyView()
-                    }
-                }
-                .frame(height: compactShelfHeight)
-                #else
                 GeometryReader { geometry in
                     // Same column geometry as the home song shelves.
                     let available = geometry.size.width - 2 * Theme.Layout.trackListInset
@@ -642,7 +469,8 @@ struct HomeToplistsSection: View {
                                     onOpen: { openDestination(.playlist(chart.id)) },
                                     onPlay: { track, tracks in
                                         player.play(tracks: tracks, source: .playlist(chart.id), startAt: track,
-                                                    context: .playlist(id: chart.id, name: chart.name))
+                                                    context: .playlist(id: chart.id, name: chart.name),
+                                                    isRecommendation: true)
                                     }
                                 )
                                 .equatable()
@@ -655,7 +483,6 @@ struct HomeToplistsSection: View {
                     }
                 }
                 .frame(height: model.toplists.isEmpty ? 0 : toplistHeight)
-                #endif
             }
         }
     }
@@ -764,108 +591,3 @@ private struct HomeToplistPreview: View, Equatable {
         .frame(maxWidth: .infinity, minHeight: reservedHeight, alignment: .topLeading)
     }
 }
-
-#if os(iOS)
-/// Borderless compact chart row for the iOS Search overview: cover on the left,
-/// chart title + top 3 songs on the right, no divider lines or card boxes.
-private struct SearchToplistCompactRow: View, Equatable {
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.chart.id == rhs.chart.id
-            && lhs.provider == rhs.provider
-            && lhs.chart.name == rhs.chart.name
-            && lhs.chart.coverImgUrl == rhs.chart.coverImgUrl
-            && lhs.failed == rhs.failed
-            && lhs.tracks?.prefix(3).map(\.id) == rhs.tracks?.prefix(3).map(\.id)
-    }
-
-    let chart: ToplistItem
-    let provider: MusicProvider?
-    let tracks: [Track]?
-    let failed: Bool
-    let onRetry: () -> Void
-    let onOpen: () -> Void
-    let onPlay: (Track, [Track]) -> Void
-
-    static let coverSize: CGFloat = 88
-    private static let coverCornerRadius: CGFloat = 15
-    /// Concentric with `coverCornerRadius`: inset (6) + badge radius (9) == 15.
-    private static let badgeInset: CGFloat = 6
-    private static let badgeDiameter: CGFloat = (coverCornerRadius - badgeInset) * 2
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 13) {
-            Button(action: onOpen) {
-                CachedAsyncImage(url: chart.coverImgUrl?.resizedImageURL(240), animated: false)
-                    .frame(width: Self.coverSize, height: Self.coverSize)
-                    .clipShape(RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous))
-                    .overlay(alignment: .topLeading) {
-                        if let provider {
-                            PlatformMark(provider: provider, size: 13)
-                                .foregroundStyle(.white)
-                                .frame(width: Self.badgeDiameter, height: Self.badgeDiameter)
-                                .background(Circle().fill(.black.opacity(0.24)))
-                                .padding(Self.badgeInset)
-                                .allowsHitTesting(false)
-                        }
-                    }
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous)
-                            .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: Self.coverCornerRadius, style: .continuous))
-            }
-            .buttonStyle(.pressable)
-            .accessibilityLabel(provider.map { "\($0.name) \(chart.name)" } ?? chart.name)
-
-            Group {
-                if let tracks, !tracks.isEmpty {
-                    VStack(alignment: .leading, spacing: 7) {
-                        ForEach(Array(tracks.prefix(3).enumerated()), id: \.element.id) { index, track in
-                            Button {
-                                onPlay(track, tracks)
-                            } label: {
-                                HStack(spacing: 7) {
-                                    Text("\(index + 1)")
-                                        .font(.system(size: 13, weight: .bold).monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                        .frame(width: 15, alignment: .leading)
-                                    Text(track.name)
-                                        .font(.system(size: 15, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                    Text(track.artistNames)
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("第 \(index + 1) 名，\(track.name)，\(track.artistNames)")
-                        }
-                    }
-                } else if failed {
-                    Button("加载失败，点击重试", action: onRetry)
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                } else if tracks != nil {
-                    Text("暂无榜单歌曲")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.secondary)
-                } else {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(0..<3, id: \.self) { _ in
-                            Capsule()
-                                .fill(.primary.opacity(0.07))
-                                .frame(height: 13)
-                        }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .frame(height: Self.coverSize)
-    }
-}
-#endif

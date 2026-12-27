@@ -77,11 +77,80 @@ final class CustomSourceStore: ObservableObject {
     private static let idleRuntimeTimeout: Duration = .seconds(300)
     private let fileURL: URL
 
-    init(fileURL: URL = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")) {
+    nonisolated static var bundledStudioSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXStudioSources", withExtension: "json")
+    }
+
+    nonisolated static var bundledFreeSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXFreeSources", withExtension: "json")
+    }
+
+    nonisolated static var bundledCatalogSourcesURL: URL? {
+        CodaResourceBundle.current?.url(forResource: "LXCatalog", withExtension: "json")
+    }
+
+    struct BundledFreeCatalog: Codable {
+        let sources: [CustomSource]
+        let preferredNames: [String]
+    }
+
+    private convenience init() {
+        let file = CodaDirectories.applicationSupport("CustomSources").appendingPathComponent("sources.json")
+        self.init(
+            fileURL: file,
+            catalogURL: Self.bundledCatalogSourcesURL,
+            freeSourcesURL: Self.bundledFreeSourcesURL,
+            studioSourcesURL: Self.bundledStudioSourcesURL
+        )
+    }
+
+    init(
+        fileURL: URL,
+        catalogURL: URL? = nil,
+        freeSourcesURL: URL? = nil,
+        studioSourcesURL: URL? = nil
+    ) {
         self.fileURL = fileURL
         if let data = try? Data(contentsOf: fileURL),
            let stored = try? JSONDecoder().decode([CustomSource].self, from: data) {
             sources = Self.enabledFirst(stored)
+        }
+        importBundledCatalogIfNeeded(studioSourcesURL, markerName: "lx-studio-20261214.installed")
+        importBundledFreeCatalogIfNeeded(freeSourcesURL, markerName: "lx-free-restore-20261215.installed")
+        importBundledCatalogIfNeeded(catalogURL, markerName: "lx-catalog-restore-20261215.installed")
+    }
+
+    private func importBundledFreeCatalogIfNeeded(_ catalogURL: URL?, markerName: String) {
+        let marker = fileURL.deletingLastPathComponent().appendingPathComponent(markerName)
+        guard let catalogURL, !FileManager.default.fileExists(atPath: marker.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let payload = try JSONDecoder().decode(BundledFreeCatalog.self, from: Data(contentsOf: catalogURL))
+            for item in payload.sources where !sources.contains(where: { $0.id == item.id || $0.name == item.name }) {
+                sources.append(item)
+            }
+            sources = Self.enabledFirst(sources)
+            try JSONEncoder().encode(sources).write(to: fileURL, options: .atomic)
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            Self.log.error("free catalog import failed: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func importBundledCatalogIfNeeded(_ catalogURL: URL?, markerName: String) {
+        let marker = fileURL.deletingLastPathComponent().appendingPathComponent(markerName)
+        guard let catalogURL, !FileManager.default.fileExists(atPath: marker.path) else { return }
+        do {
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let catalog = try JSONDecoder().decode([CustomSource].self, from: Data(contentsOf: catalogURL))
+            for item in catalog where !sources.contains(where: { $0.id == item.id || $0.name == item.name }) {
+                sources.append(item)
+            }
+            sources = Self.enabledFirst(sources)
+            try JSONEncoder().encode(sources).write(to: fileURL, options: .atomic)
+            try Data().write(to: marker, options: .atomic)
+        } catch {
+            Self.log.error("studio catalog import failed: \(error.localizedDescription, privacy: .public)")
         }
     }
 

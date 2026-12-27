@@ -26,6 +26,10 @@ struct AdaptiveCapsulePlayerBar: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
+    @State private var showPlaylistSwitcher = false
+    @State private var showModePicker = false
+    @State private var modeBounceTrigger = 0
+    @State private var playlistBounceTrigger = 0
     #if os(iOS)
     @State private var favoriteSheetTrack: Track?
     #endif
@@ -99,19 +103,46 @@ struct AdaptiveCapsulePlayerBar: View {
     private func leftTransportCluster(showsOrderAndRepeat: Bool) -> some View {
         HStack(spacing: 2) {
             if showsOrderAndRepeat {
-                AppleMusicPillIconButton(
-                    icon: player.isFMMode ? "trash" : "shuffle",
-                    label: player.isFMMode ? "不喜欢" : "随机播放",
-                    size: 13.5,
-                    active: !player.isFMMode && orderActive,
-                    disabled: !player.hasCurrentTrack
-                ) {
-                    if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+                if settings.unifiedPlaybackControlsEnabled {
+                    PlayerTapLongPressIconButton(
+                        icon: "music.note.list",
+                        label: "切换歌单",
+                        size: 13.5,
+                        width: 30,
+                        height: 36,
+                        tint: .primary,
+                        active: player.pendingPlaylistSwitch != nil,
+                        showsDot: player.pendingPlaylistSwitch != nil,
+                        bounceTrigger: playlistBounceTrigger,
+                        onTap: {
+                            playlistBounceTrigger &+= 1
+                            player.cycleQuickPlaylist()
+                        },
+                        onLongPress: {
+                            playlistBounceTrigger &+= 1
+                            showPlaylistSwitcher = true
+                        }
+                    )
+                    .popover(isPresented: $showPlaylistSwitcher) {
+                        QuickPlaylistSwitcherSheet()
+                            .environmentObject(player)
+                            .environmentObject(account)
+                    }
+                } else {
+                    AppleMusicPillIconButton(
+                        icon: player.isFMMode ? "trash" : "shuffle",
+                        label: player.isFMMode ? "不喜欢" : "随机播放",
+                        size: 13.5,
+                        active: !player.isFMMode && orderActive,
+                        disabled: !player.hasCurrentTrack
+                    ) {
+                        if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+                    }
                 }
             }
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack || player.isFMMode,
+                                  disabled: !player.canGoPrevious,
                                   action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 21, width: 34, tint: .primary, height: 36,
@@ -124,14 +155,40 @@ struct AdaptiveCapsulePlayerBar: View {
                                   disabled: !player.hasCurrentTrack,
                                   action: player.next)
             if showsOrderAndRepeat {
-                AppleMusicPillIconButton(
-                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
-                    label: "循环模式",
-                    size: 13.5,
-                    active: player.repeatMode != .off,
-                    disabled: !player.hasCurrentTrack || player.isFMMode
-                ) {
-                    player.cycleRepeatMode()
+                if settings.unifiedPlaybackControlsEnabled {
+                    PlayerTapLongPressIconButton(
+                        icon: player.playbackMode.symbolName,
+                        label: "播放模式：\(player.playbackMode.displayName)",
+                        size: 13.5,
+                        width: 30,
+                        height: 36,
+                        tint: .primary,
+                        active: player.playbackMode.isHighlighted,
+                        showsDot: false,
+                        bounceTrigger: modeBounceTrigger,
+                        onTap: {
+                            modeBounceTrigger &+= 1
+                            player.cyclePlaybackModeForExternalControl()
+                        },
+                        onLongPress: {
+                            modeBounceTrigger &+= 1
+                            showModePicker = true
+                        }
+                    )
+                    .popover(isPresented: $showModePicker) {
+                        PlaybackModePickerSheet()
+                            .environmentObject(player)
+                    }
+                } else {
+                    AppleMusicPillIconButton(
+                        icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                        label: "循环模式",
+                        size: 13.5,
+                        active: player.repeatMode != .off,
+                        disabled: !player.hasCurrentTrack || player.isFMMode
+                    ) {
+                        player.cycleClassicRepeatMode()
+                    }
                 }
             }
         }
@@ -164,38 +221,84 @@ struct AdaptiveCapsulePlayerBar: View {
                     .accessibilityHint("打开正在播放")
                     .accessibilityIdentifier("iPadOpenNowPlaying")
 
-                    let titleText = player.currentTrack?.name ?? String(localized: "未在播放")
-                    let subtitle = subtitleText
-                    HStack(spacing: 4) {
-                        SyncedMarqueePair(
-                            resetKey: "\(player.currentTrack?.id ?? 0)-\(titleText)-\(subtitle)",
-                            spacing: 1,
-                            alignment: .leading,
-                            showsSecondary: true
-                        ) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 4) {
                             Button(action: showNowPlaying) {
-                                Text(titleText)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
+                                if settings.titleMarqueeEnabled && !settings.lowPowerMode, let track = player.currentTrack {
+                                    SyncedMarqueePair(
+                                        resetKey: "barTitle:\(track.id):\(track.name)",
+                                        spacing: 0,
+                                        alignment: .leading,
+                                        showsSecondary: false,
+                                        pauseDuration: 1.6,
+                                        speed: 30
+                                    ) {
+                                        Text(track.name)
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                            .lineLimit(1)
+                                    } secondary: {
+                                        EmptyView()
+                                    }
+                                } else {
+                                    Text(player.currentTrack?.name ?? String(localized: "未在播放"))
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                }
                             }
                             .buttonStyle(.plain)
-                        } secondary: {
-                            Button(action: showNowPlaying) {
-                                Text(subtitle)
+
+                            if let track = player.currentTrack {
+                                inlineFavoriteStar(for: track)
+                            }
+                        }
+
+                        Button(action: showNowPlaying) {
+                            if settings.titleMarqueeEnabled && !settings.lowPowerMode, let track = player.currentTrack {
+                                SyncedMarqueePair(
+                                    resetKey: "barSub:\(track.id):\(subtitleText)",
+                                    spacing: 0,
+                                    alignment: .leading,
+                                    showsSecondary: false,
+                                    pauseDuration: 1.6,
+                                    speed: 30
+                                ) {
+                                    Text(subtitleText)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } secondary: {
+                                    EmptyView()
+                                }
+                            } else {
+                                Text(subtitleText)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
-                            .buttonStyle(.plain)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if let track = player.currentTrack {
-                            inlineFavoriteStar(for: track)
-                        }
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .contextMenu {
+                        if let track = player.currentTrack {
+                            Button {
+                                copyTextToPasteboard(track.name)
+                                ToastCenter.shared.show("已复制歌名：《\(track.name)》")
+                            } label: {
+                                Label("复制歌名", systemImage: "doc.on.doc")
+                            }
+                            if !track.artistNames.isEmpty {
+                                Button {
+                                    copyTextToPasteboard("\(track.name) - \(track.artistNames)")
+                                    ToastCenter.shared.show("已复制「\(track.name) - \(track.artistNames)」")
+                                } label: {
+                                    Label("复制歌名与歌手", systemImage: "music.note")
+                                }
+                            }
+                        }
+                    }
                 }
                 .padding(.bottom, 5)
 
@@ -210,32 +313,6 @@ struct AdaptiveCapsulePlayerBar: View {
                         disabled: !player.hasCurrentTrack
                     ) {
                         settings.showDesktopLyrics.toggle()
-                    }
-                    .help(settings.showDesktopLyrics && settings.desktopLyricsLocked
-                          ? "桌面歌词（已锁定，右键可解锁）"
-                          : "桌面歌词")
-                    .contextMenu {
-                        if settings.showDesktopLyrics {
-                            Button {
-                                settings.desktopLyricsLocked.toggle()
-                            } label: {
-                                Label(
-                                    settings.desktopLyricsLocked ? "解锁桌面歌词" : "锁定桌面歌词",
-                                    systemImage: settings.desktopLyricsLocked ? "lock.open" : "lock"
-                                )
-                            }
-                            Button {
-                                settings.showDesktopLyrics = false
-                            } label: {
-                                Label("关闭桌面歌词", systemImage: "xmark")
-                            }
-                        } else {
-                            Button {
-                                settings.showDesktopLyrics = true
-                            } label: {
-                                Label("显示桌面歌词", systemImage: "inset.filled.bottomthird.square")
-                            }
-                        }
                     }
                 }
                 #endif
@@ -274,11 +351,15 @@ struct AdaptiveCapsulePlayerBar: View {
         let canCollect = provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
         if canCollect {
             Button {
-                #if os(macOS)
-                AddToPlaylistPresenter.shared.track = track
-                #else
-                favoriteSheetTrack = track
-                #endif
+                if settings.directLikeToTrackPlatform && provider.supportsFavoriteChanges {
+                    Task { await account.toggleLike(track: track) }
+                } else {
+                    #if os(macOS)
+                    AddToPlaylistPresenter.shared.track = track
+                    #else
+                    favoriteSheetTrack = track
+                    #endif
+                }
             } label: {
                 Image(systemName: liked ? "star.fill" : "star")
                     .font(.system(size: 11, weight: .semibold))
@@ -287,10 +368,31 @@ struct AdaptiveCapsulePlayerBar: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .contextMenu {
+                Button {
+                    #if os(macOS)
+                    AddToPlaylistPresenter.shared.track = track
+                    #else
+                    favoriteSheetTrack = track
+                    #endif
+                } label: {
+                    Label("收藏到指定歌单…", systemImage: "text.badge.plus")
+                }
+                if provider.supportsFavoriteChanges {
+                    Button {
+                        Task { await account.toggleLike(track: track) }
+                    } label: {
+                        Label(liked ? "取消\(provider.shortName)喜欢" : "收藏到\(provider.shortName)我喜欢",
+                              systemImage: liked ? "heart.slash" : "heart.fill")
+                    }
+                }
+            }
             .accessibilityLabel("收藏")
             .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
             #if os(macOS)
-            .help(String(localized: "收藏"))
+            .help(settings.directLikeToTrackPlatform
+                  ? String(localized: "收藏到\(provider.shortName)「我喜欢的音乐」（右键可选其他歌单）")
+                  : String(localized: "收藏"))
             #endif
         }
     }
@@ -476,6 +578,7 @@ private struct AppleMusicPillIconButton: View {
 /// center track block, matching Apple Music's floating pill scrubber.
 private struct AppleMusicCapsuleScrubber: View {
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var clock = PlayerService.shared.clock
     @ObservedObject private var windowVisibility = MainWindowVisibility.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -497,17 +600,18 @@ private struct AppleMusicCapsuleScrubber: View {
             let width = max(geo.size.width, 1)
             let duration = isDragging ? dragDuration : player.duration
             let position = isDragging ? dragProgress : player.livePlaybackTime
-            let elapsed = position.isFinite ? max(position, 0) : player.clock.progress
+            let elapsed = position.isFinite ? max(position, 0) : clock.progress
             let fraction = duration.isFinite && duration > 0 ? min(max(elapsed / duration, 0), 1) : 0
             let railHeight: CGFloat = (isDragging || isHovering) ? 4 : 2.5
 
             ZStack(alignment: .leading) {
-                Color.primary.opacity(0.14)
-                (isDragging ? Color.primary : Color.primary.opacity(0.75))
-                    .frame(width: width * fraction)
+                Capsule()
+                    .fill(Color.primary.opacity(0.14))
+                    .frame(height: railHeight)
+                Capsule()
+                    .fill(isDragging ? Color.primary : Color.primary.opacity(0.75))
+                    .frame(width: width * fraction, height: railHeight)
             }
-            .frame(height: railHeight)
-            .clipShape(Capsule())
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
             .contentShape(Rectangle())
             #if os(macOS)
@@ -531,57 +635,8 @@ private struct AppleMusicCapsuleScrubber: View {
             }
         }
         .frame(height: 8)
-        #if os(macOS)
-        .background(alignment: .bottom) {
-            // Cover the full height of the center track capsule so horizontal
-            // two-finger swipes anywhere on it seek smoothly, while vertical
-            // scroll / mouse wheel works directly on the lower scrubber zone.
-            Color.clear
-                .frame(height: LandscapeChromeBar.height - 2)
-                .trackpadScrollAdjust(
-                    mode: .horizontalWithBottomVerticalZone(18),
-                    isEnabled: !player.showNowPlaying && player.hasCurrentTrack,
-                    onDelta: { delta in
-                        guard !player.showNowPlaying, player.duration.isFinite, player.duration > 0 else {
-                            return false
-                        }
-                        if !isDragging {
-                            dragDuration = player.duration
-                            dragTrackID = player.currentTrack?.id
-                            let current = player.livePlaybackTime
-                            dragProgress = current.isFinite
-                                ? min(dragDuration, max(0, current))
-                                : player.clock.progress
-                            isDragging = true
-                            player.isScrubbing = true
-                        }
-                        guard dragTrackID == player.currentTrack?.id else {
-                            cancelScrub()
-                            return false
-                        }
-                        dragProgress = min(dragDuration, max(0, dragProgress + Double(delta) * dragDuration))
-                        return true
-                    },
-                    onEnded: {
-                        if isDragging, dragTrackID == player.currentTrack?.id {
-                            player.seek(to: dragProgress)
-                        }
-                        cancelScrub()
-                    }
-                )
-        }
-        .onChange(of: player.showNowPlaying) { showing in
-            if showing && isDragging { cancelScrub() }
-        }
-        #endif
         .onChange(of: player.currentTrack?.id) { _ in
             if isDragging { cancelScrub() }
-        }
-        .onReceive(PlayerService.shared.clock.$progress) { _ in
-            // Only wake on coarse clock writes when visible and not already driven
-            // by the continuous tick loop (e.g., paused seeks or track resets).
-            guard !player.showNowPlaying, windowVisibility.isVisible, !isDragging, !updatesContinuously else { return }
-            tick &+= 1
         }
         .onDisappear { if isDragging { cancelScrub() } }
         .accessibilityElement(children: .ignore)
@@ -717,32 +772,6 @@ private struct DockedPlayerBar: View {
                                       active: settings.showDesktopLyrics) {
                     settings.showDesktopLyrics.toggle()
                 }
-                .help(settings.showDesktopLyrics && settings.desktopLyricsLocked
-                      ? "桌面歌词（已锁定，右键可解锁）"
-                      : "桌面歌词")
-                .contextMenu {
-                    if settings.showDesktopLyrics {
-                        Button {
-                            settings.desktopLyricsLocked.toggle()
-                        } label: {
-                            Label(
-                                settings.desktopLyricsLocked ? "解锁桌面歌词" : "锁定桌面歌词",
-                                systemImage: settings.desktopLyricsLocked ? "lock.open" : "lock"
-                            )
-                        }
-                        Button {
-                            settings.showDesktopLyrics = false
-                        } label: {
-                            Label("关闭桌面歌词", systemImage: "xmark")
-                        }
-                    } else {
-                        Button {
-                            settings.showDesktopLyrics = true
-                        } label: {
-                            Label("显示桌面歌词", systemImage: "inset.filled.bottomthird.square")
-                        }
-                    }
-                }
                 PlayerTransportButton(icon: "list.bullet", label: "播放列表", size: 19,
                                       width: 44, tint: .primary, height: 44,
                                       active: player.activePanel == .queue, disabled: player.isFMMode) {
@@ -840,7 +869,6 @@ struct PlayerIconButton: View {
 struct PlayerFavoriteIcon: View {
     let liked: Bool
     var size: CGFloat = 22
-    var weight: Font.Weight = .regular
     var tint: Color = .primary
     var feedbackTrigger = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -852,7 +880,7 @@ struct PlayerFavoriteIcon: View {
             Image(systemName: "star.fill")
                 .opacity(liked ? 1 : 0)
         }
-        .font(.system(size: size, weight: weight))
+        .font(.system(size: size, weight: .regular))
         .foregroundStyle(tint)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: liked)
         .modifier(PlayerSymbolBounce(trigger: feedbackTrigger))
@@ -865,16 +893,14 @@ struct PlayerFavoriteIcon: View {
 struct PlayerFavoriteButton: View {
     let track: Track?
     var size: CGFloat = 22
-    var weight: Font.Weight = .regular
     var side: CGFloat = 44
     var tint: Color = .primary
     var isSelected = false
-    var circleBackgroundDiameter: CGFloat? = nil
     var onOpen: (() -> Void)? = nil
 
     var body: some View {
-        PlayerFavoriteButtonBody(track: track, size: size, weight: weight, side: side, tint: tint,
-                                 isSelected: isSelected, circleBackgroundDiameter: circleBackgroundDiameter, onOpen: onOpen)
+        PlayerFavoriteButtonBody(track: track, size: size, side: side, tint: tint,
+                                 isSelected: isSelected, onOpen: onOpen)
             .id(track?.id)
     }
 }
@@ -882,13 +908,12 @@ struct PlayerFavoriteButton: View {
 private struct PlayerFavoriteButtonBody: View {
     let track: Track?
     let size: CGFloat
-    let weight: Font.Weight
     let side: CGFloat
     let tint: Color
     let isSelected: Bool
-    let circleBackgroundDiameter: CGFloat?
     let onOpen: (() -> Void)?
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var settings = SettingsManager.shared
     @State private var feedbackTrigger = 0
     #if os(iOS)
     @State private var sheetTrack: Track?
@@ -900,25 +925,30 @@ private struct PlayerFavoriteButtonBody: View {
         return provider.supportsFavoriteChanges || provider.supports(.playlistTrackAddition)
     }
 
+    private func openPlaylistPicker(for track: Track) {
+        if let onOpen { onOpen(); return }
+        #if os(macOS)
+        AddToPlaylistPresenter.shared.track = track
+        #else
+        sheetTrack = track
+        #endif
+    }
+
     var body: some View {
         let liked = track.map { account.isLiked($0.id) } ?? false
+        let provider = track.map { account.provider(for: $0) }
         Button {
             guard let track else { return }
-            if let onOpen { onOpen(); return }
-            #if os(macOS)
-            AddToPlaylistPresenter.shared.track = track
-            #else
-            sheetTrack = track
-            #endif
+            if settings.directLikeToTrackPlatform, let provider, provider.supportsFavoriteChanges {
+                Task { await account.toggleLike(track: track) }
+            } else {
+                openPlaylistPicker(for: track)
+            }
         } label: {
-            PlayerFavoriteIcon(liked: liked, size: size, weight: weight, tint: tint, feedbackTrigger: feedbackTrigger)
+            PlayerFavoriteIcon(liked: liked, size: size, tint: tint, feedbackTrigger: feedbackTrigger)
                 .frame(width: side, height: side)
                 .background {
-                    if let diameter = circleBackgroundDiameter {
-                        Circle()
-                            .fill(tint.opacity(isSelected ? 0.28 : 0.16))
-                            .frame(width: diameter, height: diameter)
-                    } else if isSelected {
+                    if isSelected {
                         RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(tint.opacity(0.16))
                             .padding(3)
@@ -927,6 +957,23 @@ private struct PlayerFavoriteButtonBody: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.pressable)
+        .contextMenu {
+            if let track {
+                Button {
+                    openPlaylistPicker(for: track)
+                } label: {
+                    Label("收藏到指定歌单…", systemImage: "text.badge.plus")
+                }
+                if let provider, provider.supportsFavoriteChanges {
+                    Button {
+                        Task { await account.toggleLike(track: track) }
+                    } label: {
+                        Label(liked ? "取消\(provider.shortName)喜欢" : "收藏到\(provider.shortName)我喜欢",
+                              systemImage: liked ? "heart.slash" : "heart.fill")
+                    }
+                }
+            }
+        }
         .disabled(!canCollect)
         .onChange(of: liked) { if $0 { feedbackTrigger += 1 } }
         #if os(iOS)
@@ -935,7 +982,9 @@ private struct PlayerFavoriteButtonBody: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityLabel("收藏")
         .accessibilityValue(liked ? "已收藏到「我喜欢」" : "")
-        .help(String(localized: "收藏"))
+        .help(settings.directLikeToTrackPlatform && (provider?.supportsFavoriteChanges ?? false)
+              ? String(localized: "收藏到\(provider?.shortName ?? "")「我喜欢的音乐」（右键可选歌单）")
+              : String(localized: "收藏"))
     }
 }
 
@@ -988,17 +1037,8 @@ struct PlayerVolumeIcon: View {
 struct VolumeControl: View {
     var controlWidth: CGFloat = 26
     var filled = false
-    @State private var volumeTier = Self.tier(for: PlayerService.shared.volume)
+    @EnvironmentObject private var player: PlayerService
     @State private var showPopover = false
-
-    private static func tier(for level: Float) -> Int {
-        switch level {
-        case 0: 0
-        case ..<0.4: 1
-        case ..<0.75: 2
-        default: 3
-        }
-    }
 
     var body: some View {
         Group {
@@ -1015,11 +1055,6 @@ struct VolumeControl: View {
                 PlayerIconButton(icon: volumeIcon, size: 13) { showPopover.toggle() }
             }
         }
-        // Only invalidate this popover host when the speaker glyph tier actually
-        // crosses a threshold, keeping 120Hz trackpad scrolls inside the popover smooth.
-        .onReceive(PlayerService.shared.volumeState.$level.map(Self.tier).removeDuplicates()) { tier in
-            volumeTier = tier
-        }
         .popover(isPresented: $showPopover, arrowEdge: .top) {
             VolumeSlider()
                 .padding(.vertical, 12)
@@ -1029,10 +1064,10 @@ struct VolumeControl: View {
     }
 
     private var volumeIcon: String {
-        let base: String = switch volumeTier {
+        let base: String = switch player.volume {
         case 0: "speaker.slash"
-        case 1: "speaker.wave.1"
-        case 2: "speaker.wave.2"
+        case ..<0.4: "speaker.wave.1"
+        case ..<0.75: "speaker.wave.2"
         default: "speaker.wave.3"
         }
         return filled ? "\(base).fill" : base
@@ -1040,24 +1075,16 @@ struct VolumeControl: View {
 }
 
 struct VolumeSlider: View {
-    @ObservedObject private var volumeState = PlayerService.shared.volumeState
+    @EnvironmentObject private var player: PlayerService
 
     var body: some View {
         PlayerSlider(
-            fraction: Double(volumeState.level), axis: .vertical, fillColor: .primary,
+            fraction: Double(player.volume), axis: .vertical, fillColor: .primary,
             trackColor: .primary.opacity(NowPlayingSliderStyle.trackOpacity),
-            animatesExternalChanges: false,
-            onChanged: { PlayerService.shared.setVolume(Float($0), persist: false) },
-            onEnded: { PlayerService.shared.setVolume(Float($0), persist: true) }
+            onChanged: { player.volume = Float($0) },
+            onEnded: { player.volume = Float($0) }
         )
         .frame(width: 22, height: 110)
-        .trackpadScrollAdjust(onDelta: { delta in
-            let next = min(1, max(0, Double(PlayerService.shared.volume) + Double(delta)))
-            PlayerService.shared.setVolume(Float(next), persist: false)
-            return true
-        }, onEnded: {
-            PlayerService.shared.flushPendingVolumePersistence()
-        })
     }
 
 }
@@ -1114,23 +1141,109 @@ struct IPadDockedPlayerBar: View {
 
 #endif
 
+/// Pure icon transport button supporting both quick tap-to-cycle and long-press-to-open-menu
+/// while preserving native Coda press scaling, symbol replace transition, bounce, and haptics.
+struct PlayerTapLongPressIconButton: View {
+    let icon: String
+    let label: String
+    var accessibilityValue: String = ""
+    var size: CGFloat = 17
+    let width: CGFloat
+    var height: CGFloat = 64
+    var tint: Color = PlayerControlAppearance.tint
+    var active = false
+    var showsDot = false
+    var disabled = false
+    var bounceTrigger = 0
+    let onTap: () -> Void
+    let onLongPress: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var didLongPress = false
+
+    var body: some View {
+        Button {
+            if didLongPress {
+                didLongPress = false
+                return
+            }
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            onTap()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: icon)
+                    .font(.system(size: size, weight: .semibold))
+                    .modifier(PlayerSymbolTransition(symbol: icon))
+                    .modifier(PlayerSymbolBounce(trigger: bounceTrigger))
+                if showsDot {
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 4, y: -2)
+                }
+            }
+            .foregroundStyle(tint)
+            .frame(width: width, height: height)
+            .background {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(tint.opacity(active ? 0.14 : 0))
+                    .frame(width: min(width, size + 16), height: min(height, size + 12))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.35)
+                .onEnded { _ in
+                    guard !disabled else { return }
+                    didLongPress = true
+                    #if os(iOS)
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    #endif
+                    onLongPress()
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        didLongPress = false
+                    }
+                }
+        )
+        #if os(macOS)
+        .contextMenu {
+            Button(action: onLongPress) {
+                Label("展开选择菜单", systemImage: icon)
+            }
+        }
+        #endif
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(accessibilityValue)
+        .accessibilityHint("轻点直接切换，长按打开选择菜单")
+    }
+}
+
 /// One transport row for iPhone and iPad, in either orientation.
+/// Controlled by `settings.unifiedPlaybackControlsEnabled`:
+/// - ON: Icon-only left quick playlist switcher + icon-only right 5-mode button (tap cycles, long-press opens menu).
+/// - OFF: Classic left shuffle + right 3-state repeat icon buttons.
 struct PlayerTransportControls: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     let width: CGFloat
     var height: CGFloat = 64
     /// The split player lets glyphs grow with its cover.
     var maxGlyphScale: CGFloat = 1
 
-    private var glyphScale: CGFloat { min(maxGlyphScale, width / 280) }
+    @State private var showPlaylistSwitcher = false
+    @State private var showModePicker = false
+    @State private var playlistBounceTrigger = 0
+    @State private var modeBounceTrigger = 0
 
-    private var orderIcon: String {
-        #if os(macOS)
-        player.queueOrder.symbolName
-        #else
-        "shuffle"
-        #endif
-    }
+    private var glyphScale: CGFloat { min(maxGlyphScale, width / 280) }
 
     private var orderActive: Bool {
         #if os(macOS)
@@ -1140,39 +1253,103 @@ struct PlayerTransportControls: View {
         #endif
     }
 
-    private func cycleOrder() {
-        #if os(macOS)
-        player.cycleQueueOrder()
-        #else
-        player.toggleShuffle()
-        #endif
-    }
-
     var body: some View {
-        let playPauseDiameter = min(width / 5, height, 40 * glyphScale + 16)
         HStack(spacing: 0) {
-            PlayerTransportButton(
-                icon: player.isFMMode ? "trash" : orderIcon,
-                label: player.isFMMode ? "不喜欢" : "随机播放",
-                size: 17 * glyphScale, width: width / 5, height: height,
-                active: !player.isFMMode && orderActive
-            ) {
-                if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+            if settings.unifiedPlaybackControlsEnabled {
+                PlayerTapLongPressIconButton(
+                    icon: "music.note.list",
+                    label: "切换歌单",
+                    accessibilityValue: player.activePlaylist?.title ?? "当前播放列表",
+                    size: 17 * glyphScale,
+                    width: width / 5,
+                    height: height,
+                    active: player.pendingPlaylistSwitch != nil,
+                    showsDot: player.pendingPlaylistSwitch != nil,
+                    bounceTrigger: playlistBounceTrigger,
+                    onTap: {
+                        playlistBounceTrigger &+= 1
+                        player.cycleQuickPlaylist()
+                    },
+                    onLongPress: {
+                        playlistBounceTrigger &+= 1
+                        showPlaylistSwitcher = true
+                    }
+                )
+                #if os(macOS)
+                .popover(isPresented: $showPlaylistSwitcher) {
+                    QuickPlaylistSwitcherSheet()
+                        .environmentObject(player)
+                        .environmentObject(account)
+                }
+                #else
+                .sheet(isPresented: $showPlaylistSwitcher) {
+                    QuickPlaylistSwitcherSheet()
+                        .environmentObject(player)
+                        .environmentObject(account)
+                }
+                #endif
+            } else {
+                PlayerTransportButton(
+                    icon: player.isFMMode ? "trash" : "shuffle",
+                    label: player.isFMMode ? "不喜欢" : "随机播放",
+                    size: 17 * glyphScale, width: width / 5, height: height,
+                    active: !player.isFMMode && orderActive
+                ) {
+                    if player.isFMMode { player.fmTrash() } else { player.toggleShuffle() }
+                }
             }
+
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
-                                  width: width / 5, height: height, pressDiameter: playPauseDiameter,
-                                  disabled: player.isFMMode, action: player.previous)
+                                  width: width / 5, height: height, disabled: !player.canGoPrevious, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 40 * glyphScale, width: width / 5, height: height,
                                   action: player.togglePlayPause)
                 .accessibilityIdentifier("iPadPlayPauseButton")
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
-                                  width: width / 5, height: height, pressDiameter: playPauseDiameter,
-                                  action: player.next)
-            PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
-                                  label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
-                                  active: player.repeatMode != .off, disabled: player.isFMMode,
-                                  action: player.cycleRepeatMode)
+                                  width: width / 5, height: height, action: player.next)
+
+            if settings.unifiedPlaybackControlsEnabled {
+                PlayerTapLongPressIconButton(
+                    icon: player.playbackMode.symbolName,
+                    label: "播放模式",
+                    accessibilityValue: player.playbackMode.displayName,
+                    size: 17 * glyphScale,
+                    width: width / 5,
+                    height: height,
+                    active: player.playbackMode.isHighlighted,
+                    showsDot: false,
+                    bounceTrigger: modeBounceTrigger,
+                    onTap: {
+                        modeBounceTrigger &+= 1
+                        player.cyclePlaybackModeForExternalControl()
+                    },
+                    onLongPress: {
+                        modeBounceTrigger &+= 1
+                        showModePicker = true
+                    }
+                )
+                #if os(macOS)
+                .popover(isPresented: $showModePicker) {
+                    PlaybackModePickerSheet()
+                        .environmentObject(player)
+                }
+                #else
+                .sheet(isPresented: $showModePicker) {
+                    PlaybackModePickerSheet()
+                        .environmentObject(player)
+                }
+                #endif
+            } else {
+                PlayerTransportButton(
+                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                    label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
+                    active: player.repeatMode != .off, disabled: player.isFMMode,
+                    action: player.cycleClassicRepeatMode
+                )
+            }
+        }
+        .onChange(of: player.playbackMode) { _ in
+            modeBounceTrigger &+= 1
         }
     }
 }
@@ -1190,7 +1367,6 @@ struct PlayerTransportButton: View {
     let width: CGFloat
     var tint: Color = PlayerControlAppearance.tint
     var height: CGFloat = 64
-    var pressDiameter: CGFloat? = nil
     var active = false
     var disabled = false
     let action: () -> Void
@@ -1204,14 +1380,13 @@ struct PlayerTransportButton: View {
                 .foregroundStyle(tint)
                 .frame(width: width, height: height)
                 .background {
-                    let diameter = min(width, height, size + 18)
-                    Circle()
-                        .fill(tint.opacity(active ? 0.18 : 0))
-                        .frame(width: diameter, height: diameter)
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(tint.opacity(active ? 0.14 : 0))
+                        .frame(width: min(width, size + 16), height: min(height, size + 12))
                 }
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PlayerTransportButtonStyle(diameter: pressDiameter ?? min(width, height, size + 16), tint: tint))
+        .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
         .disabled(disabled)
         .opacity(disabled ? 0.35 : 1)

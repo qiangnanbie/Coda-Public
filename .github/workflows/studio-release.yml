@@ -11,13 +11,13 @@ permissions:
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.9"
-  BUILD_NUMBER: "117"
+  VERSION: "1.6.0"
+  BUILD_NUMBER: "133"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel
+    runs-on: macos-26
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +37,7 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-dd" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            MARKETING_VERSION="0.1.7" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            MARKETING_VERSION="1.6.0" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           test -d "$APP"
@@ -63,6 +63,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + 上游 0.1.703/0.1.704 同步（不含均衡器与 K 歌）" \
-              --notes "同步 zhay1/Coda-Public 0.1.703（不含音效均衡器与 K 歌）与 0.1.704：歌手艺术字 Logo、Siri 快捷指令与后台自动化、控制中心/锁屏歌单推荐卡片、详情页头图动态高斯模糊与滚动动效、逐字歌词性能优化、缓存转存后清理、默认无缝播放、搜索页标题修复、缓存缺失片段补齐；0.1.704 修复 iOS 16 播放无声与横屏 UI 问题。保留专业音效 Studio、融合与聚合漫游 2.0、自定义源管理、锁屏全屏封面、底栏实时歌词、专属精选小方块与智能切换音频共存。"
+              --title "Coda 1.6.0 · 91vrvd 1.5/1.6 全量移植（去 AI 助手 · 南离定制版）" \
+              --notes "基于 91vrvd/Coda v1.6.0 全量移植：全平台真实听歌数据导入、5 种统一播放模式、快捷歌单切换、智能音乐漫游、锁屏控制与动态封面修复、iPhone/iPad 桌面小组件（小/中/大号）、全界面自定义背景壁纸、本地同步与一键备份恢复、听歌报告全部/本机/云端、一起听跨端房间、设置页大整理与开关搜索、闪退提醒一键反馈、本地歌单 M3U/M3U8/CUE 导入导出、插件权限与缓存管理，以及 15 项性能修复。移除 7obuAI 助手；作者/仓库/关于页与分享署名全部改为 qiangnanbie（南离）/qiangnanbie/Coda-Public。保留 Siri 快捷指令与后台自动化、控制中心媒体建议、歌手页艺术字 Logo、专业音效 Studio、聚合漫游 2.0 等自有功能。"
           fi

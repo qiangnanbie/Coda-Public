@@ -9,9 +9,18 @@ struct AutoMixSettingsSection: View {
 
     var body: some View {
         Section {
-            Toggle(isOn: $settings.automixEnabled) {
-                caption("AutoMix", detail: String(localized: "在歌曲之间智能平滑过渡。"))
+            Toggle(isOn: $settings.gaplessPlaybackEnabled) {
+                caption(
+                    String(localized: "无间隙播放（0ms 无缝衔接）"),
+                    detail: String(localized: "单引擎无缝拼接下一首歌曲（适合 Live 演唱会与概念专辑，零交叉淡化与变速，比 AutoMix 更省电；与 AutoMix 互斥）。")
+                )
             }
+            .tint(Theme.accent)
+
+            Toggle(isOn: $settings.automixEnabled) {
+                caption("AutoMix 智能混音过渡", detail: String(localized: "在歌曲之间做节拍匹配与交叉淡化过渡，不再生硬切歌（与无间隙播放互斥）。"))
+            }
+            .tint(Theme.accent)
             .accessibilityIdentifier("autoMixEnabled")
             if settings.automixEnabled {
                 Picker("混音方式", selection: $preferences.mode) {
@@ -35,7 +44,7 @@ struct AutoMixSettingsSection: View {
                 Button("恢复默认设置") { preferences.reset() }
             }
         } header: {
-            SettingsPageHeader("歌曲过渡")
+            SettingsPageHeader("AutoMix")
         } footer: {
             if settings.automixEnabled {
                 Text(footer)

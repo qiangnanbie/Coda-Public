@@ -7,7 +7,9 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
+    @ObservedObject private var settings = SettingsManager.shared
     @State private var showSettings = false
+    @AppStorage(HostFeature.podcastLibrary.key) private var podcastsEnabled = true
 
     var phoneLayout = PhonePageLayout()
     private var isPhone: Bool { phoneLayout.isEnabled }
@@ -21,6 +23,10 @@ struct LibraryView: View {
             await refresh(force: force)
             await saved
         }
+        .task(id: account.authenticatedAccountID) {
+            guard account.isLoggedIn, account.userPlaylists.isEmpty, !account.isRefreshingLibrary else { return }
+            await account.refreshLibrary(force: true)
+        }
         .toolbar {
             if isPhone {
                 ToolbarItem(placement: .primaryAction) {
@@ -28,9 +34,7 @@ struct LibraryView: View {
                         showSettings = true
                     } label: {
                         Image(systemName: "gearshape")
-                            .foregroundStyle(.primary)
                     }
-                    .tint(.primary)
                     .accessibilityLabel("设置")
                 }
             }
@@ -55,22 +59,25 @@ struct LibraryView: View {
                 showSettings = false
                 openDestination(destination)
             })
+            .onReceive(NotificationCenter.default.publisher(for: .codaDismissSettingsForBackgroundAdjust)) { _ in
+                showSettings = false
+            }
         }
     }
 
     private func refresh(force: Bool) async {
-        if account.provider.supports(.profileStatistics), account.authenticatedAccountID != nil {
-            if isPhone { await account.refreshSublists(force: force) }
-            return
+        // Always refresh playlists for the active + aggregated platforms (including NetEase on iPhone);
+        // never skip `refreshLibrary` just because the provider also supports profile statistics.
+        await account.refreshLibrary(force: force || account.userPlaylists.isEmpty)
+        if account.provider.supports(.collectionArtists)
+            || (isPhone && account.provider.supports(.profileStatistics) && account.authenticatedAccountID != nil) {
+            await account.refreshSublists(force: force)
         }
-        await account.refreshLibrary(force: force)
-        if account.provider.supports(.collectionArtists) { await account.refreshSublists(force: force) }
     }
 
     private var libraryPage: some View {
         let entries = LibraryAccountEntry.enabled
-        let activeAvatar = LibraryAccountEntry.activeAvatarURL(in: entries, activeProvider: account.provider)
-        return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : activeAvatar,
+        return ProfileDetailPage(artworkBackdropURL: isPhone ? nil : entries.first?.avatarURL,
                                  usesArtworkBackdrop: !isPhone) {
             // Its own stack, so the title can lift it on phone/compact; same spacing as the page's.
             VStack(alignment: .leading, spacing: Theme.Spacing.section) {
@@ -79,6 +86,12 @@ struct LibraryView: View {
                 accountHeader
                     .padding(.horizontal, phoneLayout.contentInset)
                     .padding(.top, Theme.Spacing.component)
+                LocalAudioLibrarySection()
+                    .padding(.horizontal, phoneLayout.contentInset)
+                LocalPlaylistsLibrarySection()
+                    .padding(.horizontal, phoneLayout.contentInset)
+                LocalFavoritesLibrarySection()
+                    .padding(.horizontal, phoneLayout.contentInset)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }
                 PlayerClearanceSpacer()
             }
@@ -89,27 +102,13 @@ struct LibraryView: View {
     private var accountHeader: some View {
         LibraryAccountHeader(
             entries: LibraryAccountEntry.enabled,
-            hasCollections: !aggregate.providers.isEmpty,
+            hasCloud: aggregate.hasCloud,
             onLogin: { showLogin = true },
+            onCloud: { openPhoneShortcut(.cloud) },
             onRecents: { openPhoneShortcut(.recents, requiresLogin: false) },
             onDownloads: { openPhoneShortcut(.downloaded, requiresLogin: false) },
-            onCollections: { openPhoneShortcut(.collections, requiresLogin: false) },
-            extras: profileExtras,
-            activeProvider: account.provider,
-            onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
-            onLiked: { openPhoneShortcut(.likedSongs, requiresLogin: false) },
-            hasLiked: !aggregate.providers.isEmpty,
-            menuExtras: profileMenuExtras
+            extras: profileExtras
         )
-    }
-
-    private var profileMenuExtras: [LibraryShortcut] {
-        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
-        return [
-            LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
-                openPhoneShortcut(.playRanking)
-            }
-        ]
     }
 
     private func openPhoneShortcut(_ destination: Destination, requiresLogin: Bool = true) {
@@ -121,14 +120,26 @@ struct LibraryView: View {
     }
 
     private var profileExtras: [LibraryShortcut] {
-        [
-            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
-                openPhoneShortcut(.cloud)
-            },
-            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
-                openPhoneShortcut(.listeningReport, requiresLogin: false)
-            }
-        ]
+        var extras: [LibraryShortcut] = []
+        if !aggregate.providers.isEmpty {
+            extras.append(LibraryShortcut(title: String(localized: "我的收藏"), icon: "star") {
+                openPhoneShortcut(.collections, requiresLogin: false)
+            })
+        }
+        if account.provider.supports(.playRanking), isPhone {
+            extras.append(LibraryShortcut(title: String(localized: "播放排行"), icon: "chart.bar") {
+                openPhoneShortcut(.playRanking)
+            })
+        }
+        if podcastsEnabled && account.isLoggedIn(on: .netease) {
+            extras.append(LibraryShortcut(title: String(localized: "网易云播客"), icon: "dot.radiowaves.left.and.right") {
+                openPhoneShortcut(.neteasePodcasts, requiresLogin: false)
+            })
+        }
+        extras.append(LibraryShortcut(title: String(localized: "听歌报告"), icon: "chart.pie") {
+            openPhoneShortcut(.listeningReport, requiresLogin: false)
+        })
+        return extras
     }
 }
 

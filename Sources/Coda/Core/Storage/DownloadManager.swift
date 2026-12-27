@@ -3,7 +3,6 @@ import Combine
 import Foundation
 import ImageIO
 import Network
-import UniformTypeIdentifiers
 #if os(iOS)
 import UIKit
 #else
@@ -133,19 +132,7 @@ final class DownloadManager: ObservableObject {
     }
 
     func downloadedSongs(in collectionID: String? = nil) -> [Track] {
-        guard let collectionID else {
-            let localEntries = LocalImportedMusic.shared.entries
-            if localEntries.isEmpty {
-                return downloadedTracks.map(\.track)
-            }
-            let combined: [(track: Track, date: Date)] =
-                downloadedTracks.map { ($0.track, $0.downloadedAt) }
-                + localEntries.map { ($0.track, $0.modifiedAt) }
-            return combined.sorted {
-                if $0.date != $1.date { return $0.date > $1.date }
-                return $0.track.name.localizedStandardCompare($1.track.name) == .orderedAscending
-            }.map(\.track)
-        }
+        guard let collectionID else { return downloadedTracks.map(\.track) }
         guard let collection = collections.first(where: { $0.id == collectionID }) else { return [] }
         let available = Set(downloadedTracks.map(\.id))
         var seen: Set<Int> = []
@@ -580,15 +567,8 @@ final class DownloadManager: ObservableObject {
         }
         var succeeded = true
         if !deletingTracks.isEmpty {
-            let localIDs = deletingTracks.filter { LocalImportedMusic.shared.isLocalImport($0) }
-            if !localIDs.isEmpty {
-                LocalImportedMusic.shared.remove(trackIDs: localIDs)
-            }
-            let managedIDs = deletingTracks.subtracting(localIDs)
-            if !managedIDs.isEmpty {
-                do { try await store.removeDownloads(trackIDs: managedIDs, accountScope: scope) }
-                catch { succeeded = false }
-            }
+            do { try await store.removeDownloads(trackIDs: deletingTracks, accountScope: scope) }
+            catch { succeeded = false }
         }
         if !cancelled.isEmpty || !deletingTracks.isEmpty { await refreshLibrary() }
         await pruneCollections()
@@ -626,26 +606,19 @@ final class DownloadManager: ObservableObject {
     @discardableResult
     func deleteLocalAudio(assetID: String, trackID: Int) async -> Bool {
         let matchingJobIDs = Set(catalog.jobs.filter { $0.assetID == assetID || ($0.track.id == trackID && $0.descriptor?.identity.id == assetID) }.map(\.id))
-        var tokensToRelease: [String] = []
         for jobID in matchingJobIDs {
             cancelNetworkRetry(jobID)
             workers.removeValue(forKey: jobID)?.task.cancel()
             displayWorkers.removeValue(forKey: jobID)?.task.cancel()
-            progress.values[jobID] = nil
-        }
-        for job in catalog.jobs where matchingJobIDs.contains(job.id) {
-            if let token = job.token {
-                transport.cancel(token: token)
-                tokensToRelease.append(token)
+            if let i = index(jobID) {
+                if let token = catalog.jobs[i].token {
+                    await store.releaseDownloadReservation(token: token)
+                    transport.cancel(token: token)
+                }
+                try? await persistence.saveResumeData(nil, jobID: jobID)
+                progress.values[jobID] = nil
+                catalog.jobs.remove(at: i)
             }
-        }
-        catalog.jobs.removeAll { matchingJobIDs.contains($0.id) }
-        publish()
-        for token in tokensToRelease {
-            await store.releaseDownloadReservation(token: token)
-        }
-        for jobID in matchingJobIDs {
-            try? await persistence.saveResumeData(nil, jobID: jobID)
         }
         var succeeded = true
         do {
@@ -893,7 +866,9 @@ final class DownloadManager: ObservableObject {
             try? await persist()
             guard current(job) else { transport.acknowledge(receipt); return }
             do {
-                let tagMetadata = checksCustomSource ? await prepareTagMetadata(for: job.track, jobID: job.id) : nil
+                let tagMetadata = (checksCustomSource && SettingsManager.shared.embedAudioMetadataOnDownload)
+                    ? await prepareTagMetadata(for: job.track, jobID: job.id)
+                    : nil
                 try await store.importDownload(
                     at: transport.inbox.appendingPathComponent(receipt.fileName),
                     descriptor: descriptor,
@@ -977,6 +952,7 @@ final class DownloadManager: ObservableObject {
             guard current(job), let i = index(job.id) else { return }
             let isSingleDownload = catalog.jobs[i].owners.contains { $0.hasPrefix("single:") }
             fetchMetadata(catalog.jobs[i])
+            if !CodaIdentity.isRunningUnderUnitTests, store === OfflineStore.shared { StorageBudgetController.shared.requestCheck() }
             if workers[job.id]?.attempt == job.attempt { workers[job.id] = nil }
             if notifyToast && isSingleDownload {
                 ToastCenter.shared.show(String(localized: "《\(job.track.name)》下载成功"))
@@ -985,13 +961,13 @@ final class DownloadManager: ObservableObject {
         } catch { await fail(job: job, error: error) }
     }
 
-    private func fail(job: DownloadJob, error: Error, allowNetworkRetry: Bool = true) async {
+    private func fail(job: DownloadJob, error: Error) async {
         guard current(job) else { return }
         if let token = job.token { await store.releaseDownloadReservation(token: token) }
         guard current(job), let i = index(job.id) else { return }
         let delays: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]
         let retries = networkRetries[job.id, default: 0]
-        let waitsForNetwork = allowNetworkRetry && ConnectivityFailure.matches(error)
+        let waitsForNetwork = ConnectivityFailure.matches(error)
             && (!network.permits(catalog.jobs[i]) || retries < delays.count)
         catalog.jobs[i].status = waitsForNetwork ? .waitingNetwork : ((error as? OfflineAudioError) == .unavailable ? .unavailable : .failed)
         catalog.jobs[i].errorMessage = waitsForNetwork ? nil : Self.message(for: error)
@@ -1190,6 +1166,20 @@ final class DownloadManager: ObservableObject {
         if moved > 0 { RunLog.info(.download, "已将 \(moved) 首已下载歌曲移到“文件”中的下载文件夹") }
     }
 
+    /// Builds a clean UTF-8 `.lrc` sidecar string from a `LyricResponse` for
+    /// offline players (Issue #33). Prefers standard LRC lines and appends
+    /// translation when available.
+    static func formatSidecarLRC(_ response: LyricResponse) -> String? {
+        let main = [response.lrc?.lyric, response.yrc?.lyric]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let main else { return nil }
+        if let trans = response.tlyric?.lyric?.trimmingCharacters(in: .whitespacesAndNewlines), !trans.isEmpty {
+            return main + "\n\n" + trans + "\n"
+        }
+        return main + "\n"
+    }
+
     private func fetchMetadata(_ job: DownloadJob) {
         guard !job.owners.isEmpty, network.permits(job), displayWorkers[job.id] == nil else { return }
         let workerID = UUID()
@@ -1197,6 +1187,18 @@ final class DownloadManager: ObservableObject {
             defer { if displayWorkers[job.id]?.id == workerID { displayWorkers[job.id] = nil } }
             guard !Task.isCancelled else { return }
             await metadataFetcher(job.track, scope)
+            if PlaybackEnhancements.downloadsLyricsWithSong(),
+               let publicDir = store.publicDirectory,
+               let assetID = job.assetID ?? job.descriptor?.identity.id,
+               let record = try? await store.record(id: assetID),
+               let fileName = record.fileName {
+                let lrcURL = publicDir.appendingPathComponent(fileName).deletingPathExtension().appendingPathExtension("lrc")
+                if !FileManager.default.fileExists(atPath: lrcURL.path),
+                   let response = try? await MusicLibrary.lyric(id: job.track.id),
+                   let text = Self.formatSidecarLRC(response) {
+                    try? Data(text.utf8).write(to: lrcURL, options: .atomic)
+                }
+            }
             guard !Task.isCancelled, displayWorkers[job.id]?.id == workerID else { return }
             let available = await metadata.hasDisplayData(track: job.track, scope: scope)
             guard !Task.isCancelled, displayWorkers[job.id]?.id == workerID else { return }
@@ -1225,48 +1227,6 @@ final class DownloadManager: ObservableObject {
         }
     }
 
-    /// Explicitly scans the user-visible local folder (`Coda` in iOS Files, or the
-    /// custom download directory on macOS) when triggered from the menu or auto-scan.
-    @discardableResult
-    func scanLocalImportedMusic() async -> LocalImportedMusic.ScanSummary {
-        var managedPaths = Set<String>()
-        if let publicDir = CodaPaths.publicDownloads,
-           let available = try? await store.availableRecords(accountScope: scope) {
-            for record in available {
-                if let name = record.fileName, !name.isEmpty {
-                    let url = name.hasPrefix("/")
-                        ? URL(fileURLWithPath: name)
-                        : publicDir.appendingPathComponent(name)
-                    managedPaths.insert(url.standardizedFileURL.path)
-                }
-            }
-        }
-        let result = await LocalImportedMusic.shared.scan(excluding: managedPaths)
-        notifyLocalImportedMusicChanged()
-        LocalImportedMusic.shared.autoMatchMissingMetadata()
-        return result
-    }
-
-    func notifyLocalImportedMusicChanged() {
-        rebuildDownloadIndex()
-        objectWillChange.send()
-    }
-
-    #if os(macOS)
-    /// Readable `歌手 - 歌名` basenames for known tracks, used when migrating
-    /// private-store downloads into a user-chosen download folder.
-    func preferredDownloadFileNames() -> [Int: String] {
-        var names: [Int: String] = [:]
-        for item in offlineTracks {
-            names[item.id] = Self.fileName(for: item.track)
-        }
-        for job in catalog.jobs where names[job.track.id] == nil {
-            names[job.track.id] = Self.fileName(for: job.track)
-        }
-        return names
-    }
-    #endif
-
     func refreshLibrary() async {
         let requestID = UUID()
         libraryScanID = requestID
@@ -1286,7 +1246,6 @@ final class DownloadManager: ObservableObject {
             }
         }
         guard libraryScanID == requestID, !Task.isCancelled else { return }
-        LocalImportedMusic.shared.restoreCachedIfPresent()
         let merged = libraryMergedTrackIDs
         offlineTracks = (result.filter { !merged.contains($0.id) } + offlineTracks.filter { merged.contains($0.id) })
             .sorted(by: Self.precedes)
@@ -1332,10 +1291,7 @@ final class DownloadManager: ObservableObject {
     }
 
     nonisolated private static func precedes(_ lhs: OfflineLibraryTrack, _ rhs: OfflineLibraryTrack) -> Bool {
-        if lhs.downloadedAt != rhs.downloadedAt {
-            return lhs.downloadedAt > rhs.downloadedAt
-        }
-        return lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
+        lhs.track.name.localizedStandardCompare(rhs.track.name) == .orderedAscending
     }
 
     /// One finished song must not rescan the library: read that song's records
@@ -1451,299 +1407,7 @@ final class DownloadManager: ObservableObject {
     }
 
     @discardableResult
-    func saveCachedTracksToDownloads(_ tracks: [Track]) async -> (saved: Int, skipped: Int, failed: Int) {
-        await start()
-        guard isReady else { return (0, 0, 0) }
-        await refreshCachedTracks()
-
-        var seen = Set<Int>()
-        var eligible: [Track] = []
-        var skipped = 0
-        for track in tracks where seen.insert(track.id).inserted {
-            guard cachedTrackIDs.contains(track.id) else { continue }
-            if downloadedTrackIDs.contains(track.id) {
-                skipped += 1
-            } else {
-                eligible.append(track)
-            }
-        }
-
-        guard !eligible.isEmpty else {
-            if skipped > 0 {
-                ToastCenter.shared.show(String(localized: "缓存歌曲均已转存到本地"))
-            } else {
-                ToastCenter.shared.show(String(localized: "没有可转存的缓存歌曲"))
-            }
-            return (0, skipped, 0)
-        }
-
-        struct PreparedCachedItem {
-            let track: Track
-            let cached: CachedAudioInfo
-            let job: DownloadJob
-            let createdFreshJob: Bool
-            #if os(iOS)
-            let cacheEntry: AudioCacheEntry
-            let leaseID: UUID
-            #endif
-        }
-
-        // 1. Inspect cached entries for all eligible tracks.
-        #if os(iOS)
-        var inspected: [(track: Track, cached: CachedAudioInfo, cacheEntry: AudioCacheEntry, leaseID: UUID)] = []
-        #else
-        var inspected: [(track: Track, cached: CachedAudioInfo)] = []
-        #endif
-        var failed = 0
-        for track in eligible {
-            #if os(iOS)
-            let cacheEntry: AudioCacheEntry? = SettingsManager.shared.enableAudioCache
-                ? (try? await AudioCache.shared.fallbackEntry(for: track.id))
-                : nil
-            guard let cacheEntry else {
-                failed += 1
-                continue
-            }
-            let leaseID = await AudioCache.shared.retain(cacheEntry)
-            guard let cached = await Task.detached(priority: .userInitiated, operation: {
-                Self.inspectCachedAudio(
-                    fileURL: cacheEntry.fileURL,
-                    fallbackByteCount: cacheEntry.metadata.byteCount,
-                    servedQuality: cacheEntry.metadata.servedQuality,
-                    requestedQuality: cacheEntry.metadata.requestedQuality,
-                    bitrate: cacheEntry.metadata.servedBitrate,
-                    duration: track.duration
-                )
-            }).value else {
-                try? await AudioCache.shared.release(leaseID)
-                failed += 1
-                continue
-            }
-            inspected.append((track, cached, cacheEntry, leaseID))
-            #else
-            let infos = await cachedAudioInfos(for: track)
-            guard let cached = infos.first else {
-                failed += 1
-                continue
-            }
-            inspected.append((track, cached))
-            #endif
-        }
-
-        guard !inspected.isEmpty else {
-            ToastCenter.shared.show(String(localized: "缓存转本地失败，请重试"))
-            return (0, skipped, failed)
-        }
-
-        // 2. Submit all download jobs together in one batch before starting imports.
-        var prepared: [PreparedCachedItem] = []
-        var tokensToRelease: [String] = []
-        for item in inspected {
-            let track = item.track
-            let cached = item.cached
-            let quality = cached.quality.rawValue
-            let owner = "single:\(track.id):\(quality)"
-            let createdFreshJob: Bool
-            let job: DownloadJob
-            if let existing = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
-                let existingID = catalog.jobs[existing].id
-                if let oldToken = catalog.jobs[existing].token {
-                    tokensToRelease.append(oldToken)
-                }
-                cancelNetworkRetry(existingID)
-                workers.removeValue(forKey: existingID)?.task.cancel()
-                let attempt = UUID()
-                catalog.jobs[existing].owners.insert(owner)
-                catalog.jobs[existing].allowsMetered = true
-                catalog.jobs[existing].status = .verifying
-                catalog.jobs[existing].attempt = attempt
-                catalog.jobs[existing].receivedBytes = cached.byteCount
-                catalog.jobs[existing].expectedBytes = cached.byteCount
-                catalog.jobs[existing].errorMessage = nil
-                createdFreshJob = false
-                job = catalog.jobs[existing]
-            } else {
-                createdFreshJob = true
-                var newJob = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: true)
-                newJob.status = .verifying
-                newJob.attempt = UUID()
-                newJob.receivedBytes = cached.byteCount
-                newJob.expectedBytes = cached.byteCount
-                catalog.jobs.append(newJob)
-                job = newJob
-            }
-            #if os(iOS)
-            prepared.append(PreparedCachedItem(
-                track: track,
-                cached: cached,
-                job: job,
-                createdFreshJob: createdFreshJob,
-                cacheEntry: item.cacheEntry,
-                leaseID: item.leaseID
-            ))
-            #else
-            prepared.append(PreparedCachedItem(track: track, cached: cached, job: job, createdFreshJob: createdFreshJob))
-            #endif
-        }
-
-        publish()
-        try? await persist()
-        ToastCenter.shared.show(String(localized: "已提交 \(prepared.count) 首缓存转本地"))
-
-        for oldToken in tokensToRelease {
-            transport.cancel(token: oldToken)
-            await store.releaseDownloadReservation(token: oldToken)
-        }
-
-        // 3. Process all submitted jobs with bounded concurrency.
-        let maxConcurrent = 3
-        var saved = 0
-        await withTaskGroup(of: Bool.self) { group in
-            var nextIndex = 0
-            func enqueueNext() {
-                guard nextIndex < prepared.count else { return }
-                let item = prepared[nextIndex]
-                nextIndex += 1
-                group.addTask { @MainActor in
-                    let ok = await self.importPreparedCachedJob(
-                        track: item.track,
-                        cached: item.cached,
-                        job: item.job,
-                        createdFreshJob: item.createdFreshJob
-                    )
-                    #if os(iOS)
-                    if ok {
-                        try? await AudioCache.shared.remove(item.cacheEntry)
-                    }
-                    try? await AudioCache.shared.release(item.leaseID)
-                    #endif
-                    return ok
-                }
-            }
-            for _ in 0..<min(maxConcurrent, prepared.count) { enqueueNext() }
-            for await ok in group {
-                if ok { saved += 1 } else { failed += 1 }
-                enqueueNext()
-            }
-        }
-
-        if saved > 0 {
-            await refreshCachedTracks()
-        }
-
-        if saved > 0 && failed > 0 {
-            ToastCenter.shared.show(String(localized: "已转存 \(saved) 首到本地，\(failed) 首失败"))
-        } else if saved > 0 {
-            ToastCenter.shared.show(String(localized: "已将 \(saved) 首转存到本地并释放缓存"))
-        } else {
-            ToastCenter.shared.show(String(localized: "缓存转本地失败，请重试"))
-        }
-        return (saved, skipped, failed)
-    }
-
-    private func importPreparedCachedJob(
-        track: Track,
-        cached: CachedAudioInfo,
-        job: DownloadJob,
-        createdFreshJob: Bool
-    ) async -> Bool {
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("cached-import-\(UUID().uuidString).\(cached.format.rawValue)")
-        defer {
-            if FileManager.default.fileExists(atPath: tempURL.path) {
-                try? FileManager.default.removeItem(at: tempURL)
-            }
-        }
-
-        let actualDuration: TimeInterval? = await Task.detached(priority: .userInitiated) {
-            OfflineAudioValidator.decodedDuration(at: cached.fileURL)
-        }.value
-
-        let descriptorDuration: TimeInterval
-        if let actualDuration, actualDuration.isFinite, actualDuration > 0 {
-            if track.duration > 0 {
-                if abs(actualDuration - track.duration) <= max(2, track.duration * 0.03) {
-                    descriptorDuration = track.duration
-                } else if actualDuration >= track.duration * 0.7 {
-                    descriptorDuration = actualDuration
-                } else {
-                    descriptorDuration = track.duration
-                }
-            } else {
-                descriptorDuration = actualDuration
-            }
-        } else {
-            await cleanupFailedCachedJob(job: job, createdFreshJob: createdFreshJob, error: OfflineAudioError.invalidAudio)
-            return false
-        }
-
-        guard descriptorDuration.isFinite, descriptorDuration > 0 else {
-            await cleanupFailedCachedJob(job: job, createdFreshJob: createdFreshJob, error: OfflineAudioError.invalidAudio)
-            return false
-        }
-
-        let copied: Bool = await Task.detached(priority: .userInitiated) {
-            do {
-                try FileManager.default.copyItem(at: cached.fileURL, to: tempURL)
-                return true
-            } catch {
-                return false
-            }
-        }.value
-        guard copied else {
-            await cleanupFailedCachedJob(job: job, createdFreshJob: createdFreshJob, error: OfflineAudioError.invalidAudio)
-            return false
-        }
-
-        let identity = OfflineAudioIdentity(
-            accountScope: scope,
-            trackID: track.id,
-            source: CustomSourceDownload.source,
-            quality: cached.quality.rawValue,
-            format: cached.format,
-            contentMD5: ""
-        )
-        let descriptor = OfflineAudioDescriptor(
-            identity: identity,
-            byteCount: cached.byteCount,
-            duration: descriptorDuration
-        )
-        do {
-            try descriptor.validate()
-            try? await metadata.save(track: track, scope: scope)
-            let tagMetadata = await prepareTagMetadata(for: track, jobID: job.id)
-            guard current(job) else { return false }
-            try await store.importDownload(
-                at: tempURL,
-                descriptor: descriptor,
-                name: Self.fileName(for: track),
-                tagMetadata: tagMetadata
-            )
-            guard current(job) else {
-                try? await store.remove(id: descriptor.identity.id)
-                return false
-            }
-            await complete(job: job, descriptor: descriptor, notifyToast: false)
-            return true
-        } catch {
-            await cleanupFailedCachedJob(job: job, createdFreshJob: createdFreshJob, error: error)
-            return false
-        }
-    }
-
-    private func cleanupFailedCachedJob(job: DownloadJob, createdFreshJob: Bool, error: Error) async {
-        let stillCurrent = current(job)
-        if createdFreshJob {
-            catalog.jobs.removeAll { $0.id == job.id }
-            publish()
-            try? await persist()
-        } else if stillCurrent {
-            await fail(job: job, error: error, allowNetworkRetry: false)
-        }
-    }
-
-    @discardableResult
-    func saveCachedToDownloads(track: Track, quality targetQuality: AudioQuality? = nil, notifyToast: Bool = true) async -> Bool {
+    func saveCachedToDownloads(track: Track, quality targetQuality: AudioQuality? = nil) async -> Bool {
         await start()
         guard isReady else { return false }
 
@@ -1759,7 +1423,7 @@ final class DownloadManager: ObservableObject {
             cacheEntry = nil
         }
         guard let cacheEntry else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "未找到本地缓存文件")) }
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
             return false
         }
         let leaseID = await AudioCache.shared.retain(cacheEntry)
@@ -1774,13 +1438,13 @@ final class DownloadManager: ObservableObject {
                 duration: track.duration
             )
         }).value else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "未找到本地缓存文件")) }
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
             return false
         }
         #else
         let infos = await cachedAudioInfos(for: track)
         guard let cached = (targetQuality.flatMap { q in infos.first(where: { $0.quality == q }) } ?? infos.first) else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "未找到本地缓存文件")) }
+            ToastCenter.shared.show(String(localized: "未找到本地缓存文件"))
             return false
         }
         #endif
@@ -1794,24 +1458,16 @@ final class DownloadManager: ObservableObject {
         }
 
         let actualDuration: TimeInterval? = await Task.detached(priority: .userInitiated) {
-            OfflineAudioValidator.decodedDuration(at: cached.fileURL)
+            do {
+                try FileManager.default.copyItem(at: cached.fileURL, to: tempURL)
+                return OfflineAudioValidator.decodedDuration(at: tempURL)
+            } catch {
+                return nil
+            }
         }.value
 
         guard let actualDuration, actualDuration.isFinite, actualDuration > 0 else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "音频校验失败，请重试")) }
-            return false
-        }
-
-        let copied: Bool = await Task.detached(priority: .userInitiated) {
-            do {
-                try FileManager.default.copyItem(at: cached.fileURL, to: tempURL)
-                return true
-            } catch {
-                return false
-            }
-        }.value
-        guard copied else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "音频校验失败，请重试")) }
+            ToastCenter.shared.show(String(localized: "音频校验失败，请重试"))
             return false
         }
 
@@ -1829,7 +1485,7 @@ final class DownloadManager: ObservableObject {
         }
 
         guard descriptorDuration.isFinite, descriptorDuration > 0 else {
-            if notifyToast { ToastCenter.shared.show(String(localized: "音频校验失败，请重试")) }
+            ToastCenter.shared.show(String(localized: "音频校验失败，请重试"))
             return false
         }
 
@@ -1849,7 +1505,7 @@ final class DownloadManager: ObservableObject {
         do {
             try descriptor.validate()
         } catch {
-            if notifyToast { ToastCenter.shared.show(Self.message(for: error)) }
+            ToastCenter.shared.show(Self.message(for: error))
             return false
         }
 
@@ -1858,32 +1514,17 @@ final class DownloadManager: ObservableObject {
         let quality = cached.quality.rawValue
         let owner = "single:\(track.id):\(quality)"
         let createdFreshJob: Bool
-        let job: DownloadJob
+        let jobIndex: Int
         if let existing = catalog.jobs.firstIndex(where: { $0.track.id == track.id && $0.quality == quality }) {
-            let existingID = catalog.jobs[existing].id
-            let oldToken = catalog.jobs[existing].token
-            cancelNetworkRetry(existingID)
-            workers.removeValue(forKey: existingID)?.task.cancel()
-            // Take ownership synchronously before suspending so old workers, transport events
-            // (`token` is computed from `attempt`), or `schedule()` cannot re-enter during the await.
-            let attempt = UUID()
+            createdFreshJob = false
             catalog.jobs[existing].owners.insert(owner)
             catalog.jobs[existing].allowsMetered = true
             catalog.jobs[existing].status = .verifying
-            catalog.jobs[existing].attempt = attempt
+            catalog.jobs[existing].attempt = UUID()
             catalog.jobs[existing].receivedBytes = cached.byteCount
             catalog.jobs[existing].expectedBytes = cached.byteCount
             catalog.jobs[existing].errorMessage = nil
-            if let oldToken {
-                transport.cancel(token: oldToken)
-                await store.releaseDownloadReservation(token: oldToken)
-            }
-            guard let refreshed = index(existingID),
-                  catalog.jobs[refreshed].attempt == attempt else {
-                return false
-            }
-            createdFreshJob = false
-            job = catalog.jobs[refreshed]
+            jobIndex = existing
         } else {
             createdFreshJob = true
             var newJob = DownloadJob(track: track, quality: quality, owner: owner, allowsMetered: true)
@@ -1892,44 +1533,34 @@ final class DownloadManager: ObservableObject {
             newJob.receivedBytes = cached.byteCount
             newJob.expectedBytes = cached.byteCount
             catalog.jobs.append(newJob)
-            job = newJob
+            jobIndex = catalog.jobs.endIndex - 1
         }
+        let job = catalog.jobs[jobIndex]
         publish()
         try? await persist()
 
         do {
-            let tagMetadata = await prepareTagMetadata(for: track, jobID: job.id)
-            guard current(job) else { return false }
+            let tagMetadata = SettingsManager.shared.embedAudioMetadataOnDownload
+                ? await prepareTagMetadata(for: track, jobID: job.id)
+                : nil
             try await store.importDownload(
                 at: tempURL,
                 descriptor: descriptor,
                 name: Self.fileName(for: track),
                 tagMetadata: tagMetadata
             )
-            guard current(job) else {
-                try? await store.remove(id: descriptor.identity.id)
-                return false
-            }
             await complete(job: job, descriptor: descriptor, notifyToast: false)
-            #if os(iOS)
-            try? await AudioCache.shared.remove(cacheEntry)
-            try? await AudioCache.shared.release(leaseID)
-            await refreshCachedTracks()
-            #endif
-            if notifyToast { ToastCenter.shared.show(String(localized: "《\(track.name)》已转存到本地并释放缓存")) }
+            ToastCenter.shared.show(String(localized: "《\(track.name)》已保存到本地下载"))
             return true
         } catch {
-            let stillCurrent = current(job)
             if createdFreshJob {
                 catalog.jobs.removeAll { $0.id == job.id }
                 publish()
                 try? await persist()
-            } else if stillCurrent {
-                await fail(job: job, error: error, allowNetworkRetry: false)
+            } else {
+                await fail(job: job, error: error)
             }
-            if notifyToast && stillCurrent && !(error is CancellationError) {
-                ToastCenter.shared.show(Self.message(for: error))
-            }
+            ToastCenter.shared.show(Self.message(for: error))
             return false
         }
     }
@@ -1962,18 +1593,14 @@ final class DownloadManager: ObservableObject {
                     originalURL
                 ].compactMap { $0 }
                 for url in candidates {
-                    guard let cachedImage = ImageCache.shared.cachedImage(for: url),
-                          let cgImage = cachedImage.cgImageRef else { continue }
-                    if let encoded = await Task.detached(priority: .utility, operation: {
-                        Self.encodeArtworkJPEG(cgImage)
-                    }).value {
+                    if let cachedImage = ImageCache.shared.cachedImage(for: url),
+                       let encoded = Self.encodeArtworkJPEG(cachedImage) {
                         artworkData = encoded
                         break
                     }
                 }
             }
             if artworkData == nil, (!network.isKnown || network.connected) {
-                let maxArtworkBytes = 12 * 1024 * 1024
                 let httpsOriginal: URL? = {
                     guard var comps = URLComponents(url: originalURL, resolvingAgainstBaseURL: false) else { return originalURL }
                     if comps.scheme == "http" { comps.scheme = "https" }
@@ -1993,9 +1620,7 @@ final class DownloadManager: ObservableObject {
                     if let (data, response) = try? await URLSession.shared.data(for: request),
                        let http = response as? HTTPURLResponse,
                        (200..<300).contains(http.statusCode),
-                       response.expectedContentLength <= Int64(maxArtworkBytes),
                        !data.isEmpty,
-                       data.count <= maxArtworkBytes,
                        CGImageSourceCreateWithData(data as CFData, nil) != nil {
                         try? await metadata.saveArtwork(data, url: originalURL, scope: scope)
                         artworkData = data
@@ -2007,17 +1632,14 @@ final class DownloadManager: ObservableObject {
         return AudioTagMetadata(track: effectiveTrack, artworkData: artworkData)
     }
 
-    private nonisolated static func encodeArtworkJPEG(_ cgImage: CGImage) -> Data? {
-        let encoded = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            encoded,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else { return nil }
-        CGImageDestinationAddImage(dest, cgImage, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
-        guard CGImageDestinationFinalize(dest), encoded.length > 0 else { return nil }
-        return encoded as Data
+    private static func encodeArtworkJPEG(_ image: PlatformImage) -> Data? {
+        #if os(iOS)
+        return image.jpegData(compressionQuality: 0.9)
+        #else
+        guard let cgImage = image.cgImageRef else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        #endif
     }
 
     private func observeForeground() {
@@ -2093,7 +1715,6 @@ final class DownloadManager: ObservableObject {
         downloadedTracks = offlineTracks.filter(\.isDownloaded)
         downloadedTrackIDs = Set(downloadedTracks.map(\.id))
         downloadedTrackIDs.formUnion(jobs.filter { $0.status == .complete && !$0.owners.isEmpty }.map { $0.track.id })
-        downloadedTrackIDs.formUnion(LocalImportedMusic.shared.trackIDs)
         refreshTrackStates()
     }
 
@@ -2121,8 +1742,7 @@ final class DownloadManager: ObservableObject {
         // song's own playability decides, as it does upstream.
         let isCached = cachedTrackIDs.contains(state.trackID)
         let cachedOffline = network.isKnown && !network.connected && isCached
-        let isLocalImport = LocalImportedMusic.shared.isLocalImport(state.trackID)
-        let isOffline = offlineTracksByID[state.trackID] != nil || isLocalImport || cachedOffline
+        let isOffline = offlineTracksByID[state.trackID] != nil || cachedOffline
         let downloadedAssets: [TrackDownloadState.DownloadedAsset] = (offlineTracksByID[state.trackID]?.assets ?? [])
             .filter { !$0.retainedBy.isEmpty }
             .sorted { lhs, rhs in

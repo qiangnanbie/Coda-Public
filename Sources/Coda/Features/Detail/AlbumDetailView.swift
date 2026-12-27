@@ -27,6 +27,7 @@ struct AlbumDetailView: View {
 
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.replaceDestination) private var replaceDestination
@@ -37,7 +38,8 @@ struct AlbumDetailView: View {
     private var usesPlaylistStyle: Bool { phoneLayout.isEnabled }
     #if os(iOS)
     private var motionCoverEnabled: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && usesPlaylistStyle && settings.motionCoverEnabled && !reduceMotion
+        UIDevice.current.userInterfaceIdiom == .phone && usesPlaylistStyle
+            && settings.motionCoverEnabled && settings.detailMotionCoversEnabled && !settings.lowPowerMode && !reduceMotion
     }
     #endif
 
@@ -202,19 +204,11 @@ struct AlbumDetailView: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPlaylistStyle)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPlaylistStyle)
         .ignoresSafeArea(edges: usesPlaylistStyle ? .top : [])
         #endif
         .loadingCrossfade(album == nil && isLoading)
-        #if os(iOS)
-        .musicLibraryArtworkBackground(album?.picUrl, motionCoverURL: motionCoverEnabled ? motionCoverURL : nil)
-        #else
         .musicLibraryArtworkBackground(album?.picUrl)
-        #endif
         .musicLibraryNavigationTitle(album?.name ?? String(localized: "专辑"), enabled: true)
-        #if os(macOS)
-        .preference(key: AppWindowTitleKey.self, value: album?.name)
-        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -330,11 +324,12 @@ struct AlbumDetailView: View {
                 return nil
                 #endif
             }(),
-            showsInlineSearch: !usesPlaylistStyle,
-            scrollBlurStyle: .album
+            showsInlineSearch: !usesPlaylistStyle
         ) {
+            let canCloudSave = provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider)
+            let isSavedState = isSubscribed || localFavorites.isSaved(kind: .album, id: albumID)
             PlaylistPrimaryActions(
-                isSaved: isSubscribed, canSave: provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider) && !isLoading,
+                isSaved: isSavedState, canSave: !isLoading,
                 canPlay: !displayedTracks.isEmpty, isSaving: isSubscribing,
                 onToggleSaved: toggleSubscribe,
                 onPlayAll: {
@@ -348,7 +343,7 @@ struct AlbumDetailView: View {
                     RecentCollectionHistory.shared.updateCover(kind: .album, id: albumID, coverURL: album.picUrl)
                 },
                 showsSaveInTrailingSlot: true,
-                saveAccessibilityLabel: isSubscribed ? String(localized: "取消收藏专辑") : String(localized: "收藏专辑"),
+                saveAccessibilityLabel: isSavedState ? String(localized: "取消收藏专辑") : (canCloudSave ? String(localized: "收藏专辑") : String(localized: "本地收藏专辑")),
                 saveAccessibilityIdentifier: "albumSubscribe"
             ) {
                 Menu {
@@ -413,6 +408,21 @@ struct AlbumDetailView: View {
 
     private func toggleSubscribe() {
         guard !isSubscribing else { return }
+        let canCloudSave = provider.supports(.collectionAlbums) && account.isLoggedIn(on: provider)
+        if !canCloudSave {
+            guard let album else { return }
+            let nowSaved = localFavorites.toggle(
+                kind: .album,
+                id: albumID,
+                provider: provider,
+                title: album.name,
+                subtitle: album.artist?.name ?? provider.name,
+                coverURL: album.picUrl,
+                trackCount: tracks.count
+            )
+            ToastCenter.shared.show(nowSaved ? String(localized: "已本地收藏专辑（可在音乐库查看）") : String(localized: "已取消本地收藏"))
+            return
+        }
         refreshGate.invalidate()
         isSubscribing = true
         let binding = MusicProviderContext.shared.authenticationKey

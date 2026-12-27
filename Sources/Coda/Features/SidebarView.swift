@@ -15,10 +15,13 @@ struct SidebarView: View {
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @ObservedObject private var aggregateMode = AggregateMode.shared
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var playlistOrder = PlaylistOrderStore.shared
     @ScaledMetric(relativeTo: .headline) private var identityTextSize: CGFloat = 14
     @ScaledMetric(relativeTo: .title2) private var sectionTextSize: CGFloat = 20
     @State private var newPlaylistProvider: MusicProvider?
     @State private var newPlaylistName = ""
+    @State private var reorderProvider: MusicProvider?
     @State private var showAccountSwitcher = false
     @State private var isHoveringIdentity = false
     @State private var gearTurns: Double = 0
@@ -30,9 +33,9 @@ struct SidebarView: View {
         Group {
             SidebarSection {
                 row(.home, title: "推荐", icon: "house.fill")
-                row(.explore, title: "探索", icon: "safari.fill")
+                // One 探索 entry, as in the tab bar: search with the 精选 shelves under it.
+                row(.search, title: "探索", icon: "safari.fill")
                 row(.account, title: "音乐库", icon: NavigationSymbol.library)
-                row(.search, title: "搜索", icon: "magnifyingglass")
             } header: {
                 sectionTitle("音乐")
             }
@@ -68,15 +71,18 @@ struct SidebarView: View {
 
                 ForEach(aggregateMode.providers) { provider in
                     let playlists = sidebarPlaylists(of: provider)
+                    let collapsed = settings.isLibraryProviderCollapsed(provider)
                     if !playlists.isEmpty || provider.supports(.playlistCreation) {
                         SidebarSection {
-                            ForEach(playlists) { entry in
-                                playlistRow(entry).transition(playlistTransition)
+                            if !collapsed {
+                                ForEach(playlists) { entry in
+                                    playlistRow(entry).transition(playlistTransition)
+                                }
                             }
                         } header: {
-                            platformHeader(provider)
+                            platformHeader(provider, count: playlists.count, isCollapsed: collapsed)
                         }
-                        .modifier(PlaylistEditAnimation(ids: playlists.map(\.id), owner: libraryOwner))
+                        .modifier(PlaylistEditAnimation(ids: collapsed ? [] : playlists.map(\.id), owner: libraryOwner))
                     }
                 }
             }
@@ -92,25 +98,60 @@ struct SidebarView: View {
     /// One platform's playlists in the library page's order, its 「我喜欢」 first.
     private func sidebarPlaylists(of provider: MusicProvider) -> [PlaylistEntry] {
         let likedID = provider == account.provider ? account.likedSongsPlaylist?.id : nil
-        return aggregateMode.orderedPlaylists(of: provider, likedID: likedID)
-            .map { PlaylistEntry(playlist: $0, provider: provider) }
+        let ordered = playlistOrder.ordered(aggregateMode.orderedPlaylists(of: provider, likedID: likedID), for: provider)
+        return ordered.map { PlaylistEntry(playlist: $0, provider: provider) }
     }
 
-    private func platformHeader(_ provider: MusicProvider) -> some View {
+    private func platformHeader(_ provider: MusicProvider, count: Int, isCollapsed: Bool) -> some View {
         HStack(spacing: 8) {
             PlatformMark(provider: provider, size: 20)
             Text(provider.name)
                 .font(.system(size: sectionTextSize, weight: .bold))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+            if count > 0 {
+                Text("\(count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             Spacer(minLength: 4)
+            Button {
+                withAnimation(AppAnimation.quick) {
+                    settings.toggleLibraryProviderCollapsed(provider)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(isCollapsed ? "展开" : "收起")
+                    Image(systemName: isCollapsed ? "chevron.down" : "chevron.up")
+                }
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(.primary.opacity(0.06), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .help(isCollapsed ? "展开\(provider.name)歌单" : "收起\(provider.name)歌单")
+            if count > 1 {
+                Button {
+                    reorderProvider = provider
+                } label: {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 13, weight: .medium))
+                        .frame(width: 28, height: SidebarLayout.hitSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("排序歌单")
+            }
             if provider.supports(.playlistCreation) {
                 Button {
                     newPlaylistProvider = provider
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 16, weight: .medium))
-                        .frame(width: SidebarLayout.hitSize, height: SidebarLayout.hitSize)
+                        .frame(width: 30, height: SidebarLayout.hitSize)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -192,6 +233,10 @@ struct SidebarView: View {
         } message: { provider in
             Text(provider.name)
         }
+        .sheet(item: $reorderProvider) { provider in
+            StudioSidebarPlaylistOrderSheet(provider: provider)
+                .environmentObject(account)
+        }
     }
 
     /// Opens the list of accounts to enable or disable.
@@ -213,19 +258,11 @@ struct SidebarView: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformCount)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showAccountSwitcher, arrowEdge: Self.popoverArrowEdge) { accountSwitcher }
+        .popover(isPresented: $showAccountSwitcher, arrowEdge: .bottom) { accountSwitcher }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }
         }
-    }
-
-    private static var popoverArrowEdge: Edge {
-        #if os(iOS)
-        return .top
-        #else
-        return .bottom
-        #endif
     }
 
     private var accountSwitcher: some View {
@@ -503,6 +540,7 @@ struct AccountDetailsView: View {
     @Environment(\.openLogin) private var openLogin
     @Environment(\.openDestination) private var openDestination
     private var layout = ProfileDetailLayout()
+    @State private var detailRefresh = PanelRefreshGate()
     @State private var recordsRefresh = PanelRefreshGate()
     @State private var displayedAccount: String?
     @State private var displayedRecordsKey = ""
@@ -513,6 +551,8 @@ struct AccountDetailsView: View {
     @State private var records: [PlayRecordItem] = []
     @State private var isLoadingRecords = false
     @State private var recordError: String?
+    @State private var detail: ProfileStatistics?
+    @State private var detailFailed = false
 
     private let rankingOnly: Bool
 
@@ -521,32 +561,18 @@ struct AccountDetailsView: View {
     var body: some View {
         Group {
             if rankingOnly ? account.profile != nil : aggregate.hasLibrary {
-                #if os(iOS)
-                let backdropURL = rankingOnly
-                    ? nil
-                    : LibraryAccountEntry.activeAvatarURL(in: libraryEntries, activeProvider: account.provider)
-                #else
-                let backdropURL = rankingOnly ? nil : libraryEntries.first?.avatarURL
-                #endif
-                ProfileDetailPage(artworkBackdropURL: backdropURL,
-                                  usesArtworkBackdrop: !rankingOnly) {
+                ProfileDetailPage(artworkBackdropURL: rankingOnly ? account.profile?.avatarUrl : libraryEntries.first?.avatarURL,
+                                  usesArtworkBackdrop: true) {
                     if !rankingOnly {
                         libraryHeader
                             .padding(.horizontal, layout.contentInset)
                             .padding(.top, Theme.Spacing.component)
                             .accessibilityIdentifier("accountPageHeader")
                     }
-                    #if os(iOS)
                     if rankingOnly, account.provider.supports(.playRanking) {
                         rankingHeader.padding(.horizontal, layout.contentInset)
                         rankingSongs
                     }
-                    #else
-                    if account.provider.supports(.playRanking) {
-                        rankingHeader.padding(.horizontal, layout.contentInset)
-                        rankingSongs
-                    }
-                    #endif
                     if !rankingOnly {
                         AggregateLibrarySections(sectionSpacing: layout.sectionSpacing)
                     }
@@ -594,22 +620,14 @@ struct AccountDetailsView: View {
         .panelRefresh(key: "account:\(week):\(rankPeriod):\(account.libraryRevision):\(statisticsRevision)") { force in
             if displayedAccount != MusicProviderContext.shared.authenticationKey {
                 displayedAccount = MusicProviderContext.shared.authenticationKey
-                records = []
-                recordsRefresh.invalidate()
+                detail = nil; records = []; detailFailed = false
+                detailRefresh.invalidate(); recordsRefresh.invalidate()
             }
-            #if os(iOS)
-            if rankingOnly {
-                await loadRecords(force: force)
-            } else {
-                await account.refreshLibrary(force: force)
-                await account.refreshSublists(force: force)
-            }
-            #else
+            async let profile: Void = loadDetail(force: force)
             async let ranking: Void = loadRecords(force: force)
             await account.refreshLibrary(force: force)
             await account.refreshSublists(force: force)
-            _ = await ranking
-            #endif
+            _ = await (profile, ranking)
         }
     }
 
@@ -617,86 +635,43 @@ struct AccountDetailsView: View {
 
     /// Every enabled account side by side, in the user's platform order.
     private var libraryHeader: some View {
-        #if os(iOS)
         LibraryAccountHeader(
             entries: libraryEntries,
-            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
+            hasCloud: aggregate.hasCloud,
             onLogin: openLogin.callAsFunction,
+            onCloud: { openDestination(.cloud) },
             onRecents: { openDestination(.recents) },
             onDownloads: { openDestination(.downloaded) },
-            onCollections: { openDestination(.collections) },
-            extras: iosLibraryExtras,
-            activeProvider: account.provider,
-            onSelectProvider: LibraryAccountEntry.switchPrimaryProvider,
-            onLiked: { openDestination(.likedSongs) },
-            hasLiked: aggregate.providers.contains(where: { $0.descriptor.likedSongsAlwaysAvailable || aggregate.likedPlaylist(of: $0) != nil }),
-            menuExtras: iosLibraryMenuExtras
-        )
-        #else
-        LibraryAccountHeader(
-            entries: libraryEntries,
-            hasCollections: aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }),
-            onLogin: openLogin.callAsFunction,
-            onRecents: { openDestination(.recents) },
-            onDownloads: { openDestination(.downloaded) },
-            onCollections: { openDestination(.collections) },
             extras: libraryExtras
         )
-        #endif
     }
 
-    #if os(iOS)
-    private var iosLibraryExtras: [LibraryShortcut] {
-        [
-            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
-                openDestination(.cloud)
-            },
-            LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
-                openDestination(.listeningReport)
-            }
-        ]
-    }
-
-    private var iosLibraryMenuExtras: [LibraryShortcut] {
-        guard aggregate.providers.contains(where: { $0.supports(.playRanking) }) else { return [] }
-        return [
-            LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
-                openDestination(.playRanking)
-            }
-        ]
-    }
-    #else
     private var libraryExtras: [LibraryShortcut] {
-        var extras: [LibraryShortcut] = [
-            LibraryShortcut(title: String(localized: "云盘"), icon: "icloud", isDisabled: !aggregate.hasCloud) {
-                openDestination(.cloud)
-            }
-        ]
-        if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
-            extras.append(LibraryShortcut(title: String(localized: "排行"), icon: "chart.bar") {
-                openDestination(.playRanking)
-            })
+        var extras: [LibraryShortcut] = []
+        if aggregate.providers.contains(where: { $0.supports(.collectionAlbums) || $0.supports(.collectionArtists) }) {
+            extras.append(LibraryShortcut(title: String(localized: "我的收藏"), icon: "star") { openDestination(.collections) })
         }
-        extras.append(LibraryShortcut(title: String(localized: "报告"), icon: "chart.pie") {
-            openDestination(.listeningReport)
-        })
+        if aggregate.providers.contains(where: { $0.supports(.playRanking) }) {
+            extras.append(LibraryShortcut(title: String(localized: "播放排行"), icon: "chart.bar") { openDestination(.playRanking) })
+        }
+        extras.append(LibraryShortcut(title: String(localized: "听歌报告"), icon: "chart.pie") { openDestination(.listeningReport) })
         return extras
     }
-    #endif
 
     private var profileActions: some View {
         let hasProfile = account.profile != nil
         return PlaylistPrimaryActions(
             isSaved: false, canSave: hasProfile && aggregate.hasCloud,
-            canPlay: !hasProfile || account.likedSongsPlaylist != nil,
+            canPlay: !hasProfile || (account.provider.supports(.playRanking) ? !records.isEmpty && !isLoadingRecords : account.likedSongsPlaylist != nil),
             isSaving: false,
             onToggleSaved: { openDestination(.cloud) },
             onPlayAll: {
                 if !hasProfile { openLogin() }
+                else if account.provider.supports(.playRanking) { playRecords() }
                 else if let liked = account.likedSongsPlaylist { openDestination(.playlist(liked.id)) }
             },
             leadingIcon: "icloud.fill",
-            primaryTitle: hasProfile ? "我喜欢的音乐" : "登录",
+            primaryTitle: hasProfile ? (account.provider.supports(.playRanking) ? "播放排行" : "我喜欢的音乐") : "登录",
             primaryIcon: hasProfile ? "play.fill" : "person.crop.circle",
             showsSaveButton: hasProfile && aggregate.hasCloud,
             saveAccessibilityLabel: String(localized: "云盘"),
@@ -712,9 +687,6 @@ struct AccountDetailsView: View {
                     }
                 }
                 Button { openDestination(.downloaded) } label: { Label("下载", systemImage: "arrow.down.circle") }
-                if hasProfile && account.provider.supports(.playRanking) {
-                    Button { openDestination(.playRanking) } label: { Label("播放排行", systemImage: "chart.bar") }
-                }
                 Button { openDestination(.listeningReport) } label: { Label("听歌报告", systemImage: "chart.pie") }
             } label: { PlaylistMoreLabel() }
             .accessibilityLabel("账户选项")
@@ -724,22 +696,31 @@ struct AccountDetailsView: View {
 
     private var usesVerticalRanking: Bool {
         #if os(iOS)
-        true
+        rankingOnly || UIDevice.current.userInterfaceIdiom == .phone
         #else
         rankingOnly
+        #endif
+    }
+
+    private func accountModuleAction(_ destination: Destination) -> (() -> Void)? {
+        #if os(iOS)
+        guard UIDevice.current.userInterfaceIdiom == .pad, !rankingOnly else { return nil }
+        return { openDestination(destination) }
+        #else
+        return nil
         #endif
     }
 
     private var rankingHeader: some View {
         ViewThatFits(in: .horizontal) {
             HStack(spacing: Theme.Spacing.component) {
-                SectionHeader(title: "听歌排行")
+                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
                 rankingPeriodPicker
             }
             VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-                SectionHeader(title: "听歌排行")
+                SectionHeader(title: "听歌排行", action: accountModuleAction(.playRanking))
                 rankingPeriodPicker
             }
         }
@@ -799,6 +780,29 @@ struct AccountDetailsView: View {
     }
 
     @MainActor
+    private func loadDetail(force: Bool = true) async {
+        guard account.provider.supports(.profileStatistics), let uid = account.authenticatedAccountID else { return }
+        guard let ticket = detailRefresh.begin(key: "\(uid):\(SidebarResources.playbackRevision):\(statisticsRevision)", lifetime: 60, force: force) else { return }
+        var success = false
+        defer { detailRefresh.finish(ticket, success: success) }
+        do {
+            let fetched = try await MusicLibrary.profileStatistics(uid: uid)
+            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
+            detail = fetched
+            detailFailed = false
+            success = true
+        } catch {
+            guard detailRefresh.accepts(ticket), account.authenticatedAccountID == uid else { return }
+            detailFailed = true
+        }
+    }
+
+    private func playRecords(startAt track: Track? = nil) {
+        PlayerService.shared.play(tracks: records.map(\.song), source: .none,
+                                  startAt: track, context: .recents)
+    }
+
+    @MainActor
     private func loadRecords(force: Bool = true) async {
         guard account.provider.supports(.playRanking), account.isLoggedIn, let uid = account.profile?.userId else {
             isLoadingRecords = false
@@ -825,8 +829,6 @@ struct AccountDetailsView: View {
             records = fetched
             success = true
             isLoadingRecords = false
-        } catch is CancellationError {
-            isLoadingRecords = false
         } catch {
             guard recordsRefresh.accepts(ticket), MusicProviderContext.shared.authenticationKey == binding, week == requestedWeek, rankPeriod == period else { return }
             recordError = "听歌排行加载失败，请重试"
@@ -839,76 +841,28 @@ struct AccountDetailsView: View {
 struct AccountSwitcherPopover: View {
     @ObservedObject private var accountManager = MusicAccountManager.shared
     @ObservedObject private var aggregateMode = AggregateMode.shared
-    @State private var contentHeight: CGFloat = 0
-
-    private static let maxPopoverHeight: CGFloat = 480
-
-    private var popoverWidth: CGFloat {
-        #if os(iOS)
-        return 340
-        #else
-        return 310
-        #endif
-    }
-
-    /// Outer padding + inner card radius are paired to stay spacious and visually balanced.
-    private var popoverPadding: CGFloat {
-        #if os(iOS)
-        return 14
-        #else
-        return 12
-        #endif
-    }
-
-    private var cardCornerRadius: CGFloat {
-        #if os(iOS)
-        if #available(iOS 26.0, *) { return 22 }
-        return 18
-        #else
-        return 14
-        #endif
-    }
-
-    private var cardSpacing: CGFloat { 10 }
 
     var body: some View {
-        let cards = VStack(spacing: cardSpacing) {
-            // In the order set in account management; platforms without an
-            // account are browsed as a guest, and signing in lives in settings.
-            ForEach(AccountCardEntry.all) { entry in
-                switch entry {
-                case .account(let item):
-                    switcherRow(AccountCardIdentity(item), isOn: aggregateMode.isUsing(item)) { toggle(item) }
-                case .guest(let provider):
-                    switcherRow(.guest(provider), isOn: aggregateMode.isUsingGuest(provider)) {
-                        aggregateMode.toggleGuest(provider)
+        ScrollView {
+            VStack(spacing: 10) {
+                // In the order set in account management; platforms without an
+                // account are browsed as a guest, and signing in lives in settings.
+                ForEach(AccountCardEntry.all) { entry in
+                    switch entry {
+                    case .account(let item):
+                        switcherRow(AccountCardIdentity(item), isOn: aggregateMode.isUsing(item)) { toggle(item) }
+                    case .guest(let provider):
+                        switcherRow(.guest(provider), isOn: aggregateMode.isUsingGuest(provider)) {
+                            aggregateMode.toggleGuest(provider)
+                        }
                     }
                 }
             }
+            .padding(12)
         }
-        .padding(popoverPadding)
-
-        // Keep the popover tightly sized to its cards; only switch to a capped
-        // ScrollView when the list actually exceeds maxPopoverHeight.
-        Group {
-            if contentHeight > Self.maxPopoverHeight {
-                ScrollView {
-                    cards
-                }
-                .frame(height: Self.maxPopoverHeight)
-            } else {
-                cards
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .background {
-            cards
-                .hidden()
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-        }
-        .frame(width: popoverWidth)
+        .frame(width: 300)
+        .frame(maxHeight: 460)
+        .fixedSize(horizontal: false, vertical: true)
         .tint(Theme.accent)
         .task { await accountManager.refreshMemberships() }
         .modifier(PopoverOnCompact())
@@ -916,7 +870,7 @@ struct AccountSwitcherPopover: View {
 
     private func switcherRow(_ identity: AccountCardIdentity, isOn: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            SwitcherCard(identity: identity, isOn: isOn, cornerRadius: cardCornerRadius)
+            SwitcherCard(identity: identity, isOn: isOn)
         }
         .buttonStyle(SwitcherCardButtonStyle())
         .disabled(accountManager.isSwitching)
@@ -938,14 +892,6 @@ struct AccountSwitcherGlassPill: View {
     @ObservedObject private var aggregateMode = AggregateMode.shared
     @State private var showPopover = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static var popoverArrowEdge: Edge {
-        #if os(iOS)
-        return .top
-        #else
-        return .bottom
-        #endif
-    }
 
     private var height: CGFloat { FloatingGlassCircleButton.defaultDiameter }
 
@@ -991,7 +937,7 @@ struct AccountSwitcherGlassPill: View {
         .accessibilityLabel("管理启用的账号")
         .accessibilityValue(Text("Coda，\(platformCount)"))
         .accessibilityIdentifier("sidebarPlatformMenu")
-        .popover(isPresented: $showPopover, arrowEdge: Self.popoverArrowEdge) { AccountSwitcherPopover() }
+        .popover(isPresented: $showPopover, arrowEdge: .top) { AccountSwitcherPopover() }
         .task(id: "\(accountManager.currentID ?? "guest")|\(currentAccount?.credentials.hashValue ?? 0)") {
             try? accountManager.rememberCurrent()
             if let current = currentAccount { await accountManager.refreshStatus(of: current) }

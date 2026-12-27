@@ -108,6 +108,8 @@ final class CustomSourcesPresentation: ObservableObject {
 /// format. Coda ships none. Enabled scripts are listed first, disabled ones
 /// after them; the order is kept automatically and cannot be changed by hand.
 struct CustomSourcesSection: View {
+    @AppStorage(HostFeature.customLatency.key) private var showLatency = true
+    @AppStorage(HostFeature.sourceRename.key) private var allowRename = true
     @ObservedObject private var store = CustomSourceStore.shared
     @ObservedObject var presentation: CustomSourcesPresentation
     @EnvironmentObject private var fileImporter: FilePicker
@@ -127,7 +129,7 @@ struct CustomSourcesSection: View {
                 offsets.map { store.sources[$0] }.forEach { store.remove($0.id) }
             }
 
-            if store.hasEnabledSources {
+            if showLatency && store.hasEnabledSources {
                 Button { store.measureLatenciesAndSort() } label: {
                     actionLabel(
                         store.isMeasuringLatency ? "正在测速并按延迟排序…" : "检测延迟并按速度优先排序",
@@ -189,7 +191,7 @@ struct CustomSourcesSection: View {
                         HStack(spacing: 6) {
                             availabilityDot(source)
                             Text(source.name)
-                            latency(source)
+                            if showLatency { latency(source) }
                         }
                         if let detail = Self.detail(source) {
                             Text(detail)
@@ -215,18 +217,20 @@ struct CustomSourcesSection: View {
             }
         }
         .contextMenu {
-            Button {
-                presentation.renameText = source.name
-                presentation.pendingRename = source
-            } label: {
-                Label("重命名", systemImage: "pencil")
+            if allowRename {
+                Button {
+                    presentation.renameText = source.name
+                    presentation.pendingRename = source
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
             }
             Button {
                 Task { await store.reload(source.id) }
             } label: {
                 Label("重新加载", systemImage: "arrow.clockwise")
             }
-            if source.isEnabled {
+            if showLatency && source.isEnabled {
                 Button {
                     store.measureLatency(source.id)
                 } label: {
@@ -254,16 +258,60 @@ struct CustomSourcesSection: View {
             } label: {
                 Label("删除", systemImage: "trash")
             }
-            Button {
-                presentation.renameText = source.name
-                presentation.pendingRename = source
-            } label: {
-                Label("重命名", systemImage: "pencil")
+            if allowRename {
+                Button {
+                    presentation.renameText = source.name
+                    presentation.pendingRename = source
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                .tint(.blue)
             }
-            .tint(.blue)
         }
         #endif
     }
+
+    #if os(macOS)
+    /// The ≡ grip, like the play queue's: drag it up or down and the row
+    /// trades places with each row the pointer passes.
+    private func dragHandle(_ source: CustomSource) -> some View {
+        Image(systemName: "line.3.horizontal")
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(dragging == source.id ? AnyShapeStyle(Theme.accent) : AnyShapeStyle(.tertiary))
+            .frame(width: 28, height: 36)
+            .contentShape(Rectangle())
+            #if os(macOS)
+            .onHover { inside in
+                if inside { NSCursor.openHand.push() } else { NSCursor.pop() }
+            }
+            #endif
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 2, coordinateSpace: .global)
+                    .onChanged { value in reorder(source.id, by: value.translation.height) }
+                    .onEnded { _ in
+                        dragging = nil
+                        dragStart = nil
+                    }
+            )
+            .accessibilityLabel("拖动以调整「\(source.name)」的顺序")
+    }
+
+    /// Moves the row one place per row height dragged, counted from where
+    /// the drag began, so it does not depend on other rows' frames updating.
+    private func reorder(_ id: String, by translation: CGFloat) {
+        guard let current = store.sources.firstIndex(where: { $0.id == id }) else { return }
+        if dragging != id || dragStart == nil {
+            dragging = id
+            dragStart = (current, max(rowFrames[id]?.height ?? 60, 30))
+        }
+        guard let start = dragStart else { return }
+        let target = min(max(start.index + Int((translation / start.height).rounded()), 0), store.sources.count - 1)
+        guard target != current else { return }
+        withAnimation(.easeInOut(duration: 0.15)) {
+            store.move(fromOffsets: [current], toOffset: target > current ? target + 1 : target)
+        }
+    }
+    #endif
 
     /// Green when the script loaded and declared platforms, red when it failed,
     /// gray (breathing while loading) when it is off or not loaded yet.

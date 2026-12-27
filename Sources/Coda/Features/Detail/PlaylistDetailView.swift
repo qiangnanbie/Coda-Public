@@ -54,6 +54,7 @@ struct PlaylistDetailView: View {
     // This page only sends playback commands; individual rows observe playback.
     private let player = PlayerService.shared
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
     @State private var showFullDescription = false
@@ -289,16 +290,12 @@ struct PlaylistDetailView: View {
         }
         #if os(iOS)
         .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
         .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
         #endif
         .id("playlistTop")
         .loadingCrossfade(model.isLoading)
-        .musicLibraryArtworkBackground(displayedDetail?.coverURL)
+        .modifier(DetailArtworkBackground(artworkURL: displayedDetail?.coverURL))
         .musicLibraryNavigationTitle(displayedDetail?.name ?? String(localized: "歌单"), enabled: true)
-        #if os(macOS)
-        .preference(key: AppWindowTitleKey.self, value: displayedDetail?.name)
-        #endif
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
@@ -376,23 +373,26 @@ struct PlaylistDetailView: View {
                 : String(localized: "\(detail.trackCount) 首歌曲"),
             filter: $model.filter, searchFocused: $searchFocused,
             fullBleedArtwork: usesPhoneHeader,
-            showsInlineSearch: !usesPhoneHeader,
-            scrollBlurStyle: .album
+            showsInlineSearch: !usesPhoneHeader
         ) {
             detailActions(detail)
         }
     }
 
     private func detailActions(_ detail: PlaylistDetail, horizontalPadding: CGFloat? = nil) -> some View {
-        PlaylistPrimaryActions(
-            isSaved: detail.subscribed || isOwnPlaylist,
-            canSave: canSubscribe(detail),
+        let canCloud = canSubscribe(detail)
+        let savedLocally = localFavorites.isSaved(kind: .playlist, id: detail.id)
+        let isSaved = detail.subscribed || isOwnPlaylist || savedLocally
+        return PlaylistPrimaryActions(
+            isSaved: isSaved,
+            canSave: canCloud || !isOwnPlaylist,
             canPlay: !playable.isEmpty,
             isSaving: isSubscribing,
             onToggleSaved: { toggleSubscribe(detail) },
             onPlayAll: {
                 player.play(tracks: playable, source: detail.playSource,
-                            context: .playlist(id: playlistID, name: detail.name))
+                            context: .playlist(id: playlistID, name: detail.name),
+                            isRecommendation: recommendationContext != nil ? true : nil)
                 RecentCollectionHistory.shared.updateCover(kind: .playlist, id: playlistID, coverURL: detail.coverURL)
             },
             onShufflePlay: {
@@ -441,19 +441,15 @@ struct PlaylistDetailView: View {
                 .disabled(playable.isEmpty)
         }
         if isOwnPlaylist, !isLikedPlaylist, provider.supportsPlaylistRename {
-            Button {
+            Button("重命名歌单") {
                 playlistName = detail.name
                 showRename = true
-            } label: {
-                Label("重命名歌单", systemImage: "pencil")
             }
             .disabled(isRenaming || isDeleting)
         }
         if isOwnPlaylist, !isLikedPlaylist, provider.supports(.playlistDeletion) {
-            Button(role: .destructive) { confirmDelete = true } label: {
-                Label("删除歌单", systemImage: "trash")
-            }
-            .disabled(isDeleting)
+            Button("删除歌单", role: .destructive) { confirmDelete = true }
+                .disabled(isDeleting)
         }
         Menu {
             Picker("排序方式", selection: $model.sortOrder) {
@@ -494,7 +490,21 @@ struct PlaylistDetailView: View {
     }
 
     private func toggleSubscribe(_ detail: PlaylistDetail) {
-        guard !isSubscribing, canSubscribe(detail) else { return }
+        guard !isSubscribing else { return }
+        if !canSubscribe(detail) {
+            guard !isOwnPlaylist else { return }
+            let nowSaved = localFavorites.toggle(
+                kind: .playlist,
+                id: detail.id,
+                provider: provider,
+                title: detail.name,
+                subtitle: detail.creator?.nickname ?? provider.name,
+                coverURL: detail.coverURL,
+                trackCount: detail.trackCount
+            )
+            ToastCenter.shared.show(nowSaved ? String(localized: "已本地收藏歌单（可在音乐库查看）") : String(localized: "已取消本地收藏"))
+            return
+        }
         let binding = MusicProviderContext.shared.authenticationKey
         let target = !detail.subscribed
         isSubscribing = true

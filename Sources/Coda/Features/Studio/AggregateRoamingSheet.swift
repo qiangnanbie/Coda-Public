@@ -14,7 +14,7 @@ struct AggregateRoamingBannerCard: View {
     private var busy: Bool { roaming.isLoading || roaming.isAppending }
 
     var body: some View {
-        if settings.aggregateRoamingEnabled {
+        if settings.enhancedFeaturesEnabled && settings.aggregateRoamingEnabled {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 12) {
                     Button {

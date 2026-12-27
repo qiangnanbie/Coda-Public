@@ -5,18 +5,23 @@ import SwiftUI
 public struct CodaApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    @StateObject private var player = PlayerService.shared
+    @StateObject private var account = AccountStore.shared
+    @StateObject private var settings = SettingsManager.shared
+    @StateObject private var toasts = ToastCenter.shared
+    @StateObject private var shortcuts = ShortcutManager.shared
+
     public init() {}
 
     public var body: some Scene {
-        // Keep the root App scene free of `@StateObject` singleton subscriptions so
-        // playback, toast, or account updates never re-evaluate the top-level Window.
         Window("Coda", id: "main") {
-            MainWindowSceneRoot()
-                .environmentObject(PlayerService.shared)
-                .environmentObject(AccountStore.shared)
-                .environmentObject(SettingsManager.shared)
-                .environmentObject(ToastCenter.shared)
+            MainWindow()
+                .environmentObject(player)
+                .environmentObject(account)
+                .environmentObject(settings)
+                .environmentObject(toasts)
                 .tint(Theme.accent)
+                .preferredColorScheme(settings.appearance.colorScheme)
                 .frame(minWidth: WindowLayout.minimumWidth,
                        minHeight: Theme.Layout.minWindowHeight)
         }
@@ -39,153 +44,61 @@ public struct CodaApp: App {
                 .keyboardShortcut(",", modifiers: .command)
             }
 
-            CodaToolbarCommands()
-            CodaPlaybackCommands()
-        }
-    }
-}
-
-private struct MainWindowSceneRoot: View {
-    @State private var preferredScheme: ColorScheme? = SettingsManager.shared.appearance.colorScheme
-
-    var body: some View {
-        MainWindow()
-            .preferredColorScheme(preferredScheme)
-            .onReceive(SettingsManager.shared.$appearance.map(\.colorScheme).removeDuplicates()) { scheme in
-                preferredScheme = scheme
-            }
-    }
-}
-
-@MainActor
-private final class ToolbarMenuState: ObservableObject {
-    static let shared = ToolbarMenuState()
-    @Published private(set) var wideCoverFlowEnabled: Bool
-
-    private init() {
-        let settings = SettingsManager.shared
-        wideCoverFlowEnabled = settings.wideCoverFlowEnabled
-        settings.$wideCoverFlowEnabled.removeDuplicates()
-            .assign(to: &$wideCoverFlowEnabled)
-    }
-}
-
-private struct CodaToolbarCommands: Commands {
-    @ObservedObject private var menu = ToolbarMenuState.shared
-
-    var body: some Commands {
-        CommandGroup(after: .toolbar) {
-            Button(menu.wideCoverFlowEnabled ? String(localized: "切换为一般样式") : String(localized: "切换为封面流")) {
-                NotificationCenter.default.post(name: .toggleCoverFlow, object: nil)
-            }
-            .keyboardShortcut("\\", modifiers: .command)
-        }
-    }
-}
-
-@MainActor
-private final class PlaybackMenuState: ObservableObject {
-    static let shared = PlaybackMenuState()
-    @Published private(set) var isPlaying: Bool
-    @Published private(set) var hasCurrentTrack: Bool
-    @Published private(set) var isCurrentTrackLiked: Bool
-    @Published private(set) var showDesktopLyrics: Bool
-    @Published private(set) var desktopLyricsLocked: Bool
-    private var cancellables = Set<AnyCancellable>()
-
-    private init() {
-        let player = PlayerService.shared
-        let account = AccountStore.shared
-        let settings = SettingsManager.shared
-        isPlaying = player.isPlaying
-        hasCurrentTrack = player.hasCurrentTrack
-        isCurrentTrackLiked = player.currentTrack.map { account.isLiked($0.id) } ?? false
-        showDesktopLyrics = settings.showDesktopLyrics
-        desktopLyricsLocked = settings.desktopLyricsLocked
-
-        player.$isPlaying.removeDuplicates()
-            .assign(to: &$isPlaying)
-        player.$currentTrack.map { $0 != nil }.removeDuplicates()
-            .assign(to: &$hasCurrentTrack)
-        settings.$showDesktopLyrics.removeDuplicates()
-            .assign(to: &$showDesktopLyrics)
-        settings.$desktopLyricsLocked.removeDuplicates()
-            .assign(to: &$desktopLyricsLocked)
-        Publishers.CombineLatest3(
-            player.$currentTrack.map { $0?.id }.removeDuplicates(),
-            account.$likedTrackIDs,
-            AggregateMode.shared.$libraries
-        )
-        .map { trackID, _, _ in
-            trackID.map { AccountStore.shared.isLiked($0) } ?? false
-        }
-        .removeDuplicates()
-        .assign(to: &$isCurrentTrackLiked)
-    }
-}
-
-private struct CodaPlaybackCommands: Commands {
-    @ObservedObject private var menu = PlaybackMenuState.shared
-    @ObservedObject private var shortcuts = ShortcutManager.shared
-
-    var body: some Commands {
-        let player = PlayerService.shared
-        CommandMenu("播放") {
-            Button(menu.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
-                player.togglePlayPause()
-            }
-            .disabled(!menu.hasCurrentTrack)
-
-            Button("下一首") { player.next() }
-                .keyboardShortcut(shortcuts.shortcut(for: .nextTrack, isGlobal: false).keyboardShortcut)
-            Button("上一首") { player.previous() }
-                .keyboardShortcut(shortcuts.shortcut(for: .previousTrack, isGlobal: false).keyboardShortcut)
-
-            Divider()
-
-            // One shortcut for the whole queue-order cycle, like the button
-            // it mirrors: ⇧⌘S walks 列表 → 随机 → AutoMix → 列表, and the
-            // third stop is simply absent where it could do nothing.
-            Button("播放顺序") { player.cycleQueueOrder() }
-                .keyboardShortcut(shortcuts.shortcut(for: .cycleQueueOrder, isGlobal: false).keyboardShortcut)
-            Button("循环模式") { player.cycleRepeatMode() }
-                .keyboardShortcut(shortcuts.shortcut(for: .cycleRepeatMode, isGlobal: false).keyboardShortcut)
-
-            Divider()
-
-            SleepTimerMenu(player: player)
-
-            Divider()
-
-            Button(menu.isCurrentTrackLiked ? String(localized: "取消喜欢") : String(localized: "喜欢")) {
-                if let track = player.currentTrack {
-                    Task { await AccountStore.shared.toggleLike(trackID: track.id) }
+            CommandGroup(after: .toolbar) {
+                Button(settings.wideCoverFlowEnabled ? String(localized: "切换为一般样式") : String(localized: "切换为封面流")) {
+                    NotificationCenter.default.post(name: .toggleCoverFlow, object: nil)
                 }
-            }
-            .keyboardShortcut(shortcuts.shortcut(for: .toggleLike, isGlobal: false).keyboardShortcut)
-            .disabled(!menu.hasCurrentTrack)
-
-            Button("歌词") {
-                player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
-            }
-            .keyboardShortcut(shortcuts.shortcut(for: .toggleLyrics, isGlobal: false).keyboardShortcut)
-
-            Button("播放队列") {
-                player.activePanel = player.activePanel == .queue ? nil : .queue
-            }
-            .keyboardShortcut(shortcuts.shortcut(for: .toggleQueue, isGlobal: false).keyboardShortcut)
-
-            Divider()
-
-            Button(menu.showDesktopLyrics ? String(localized: "隐藏桌面歌词") : String(localized: "显示桌面歌词")) {
-                SettingsManager.shared.showDesktopLyrics.toggle()
+                .keyboardShortcut("\\", modifiers: .command)
             }
 
-            Button(menu.desktopLyricsLocked ? String(localized: "解锁桌面歌词") : String(localized: "锁定桌面歌词")) {
-                SettingsManager.shared.desktopLyricsLocked.toggle()
+            CommandMenu("播放") {
+                Button(player.isPlaying ? String(localized: "暂停") : String(localized: "播放")) {
+                    player.togglePlayPause()
+                }
+                .disabled(!player.hasCurrentTrack)
+
+                Button("下一首") { player.next() }
+                    .keyboardShortcut(shortcuts.shortcut(for: .nextTrack, isGlobal: false).keyboardShortcut)
+                Button("上一首") { player.previous() }
+                    .keyboardShortcut(shortcuts.shortcut(for: .previousTrack, isGlobal: false).keyboardShortcut)
+
+                Divider()
+
+                // One shortcut for the whole queue-order cycle, like the button
+                // it mirrors: ⇧⌘S walks 列表 → 随机 → AutoMix → 列表, and the
+                // third stop is simply absent where it could do nothing.
+                Button("播放顺序") { player.cycleQueueOrder() }
+                    .keyboardShortcut(shortcuts.shortcut(for: .cycleQueueOrder, isGlobal: false).keyboardShortcut)
+                Button("循环模式") { player.cycleRepeatMode() }
+                    .keyboardShortcut(shortcuts.shortcut(for: .cycleRepeatMode, isGlobal: false).keyboardShortcut)
+
+                Divider()
+
+                SleepTimerMenu(player: player)
+
+                Divider()
+
+                Button(player.currentTrack.map { AccountStore.shared.isLiked($0.id) ? String(localized: "取消喜欢") : String(localized: "喜欢") } ?? String(localized: "喜欢")) {
+                    if let track = player.currentTrack {
+                        Task { await account.toggleLike(trackID: track.id) }
+                    }
+                }
+                .keyboardShortcut(shortcuts.shortcut(for: .toggleLike, isGlobal: false).keyboardShortcut)
+                .disabled(!player.hasCurrentTrack)
+
+                Button("歌词") {
+                    player.activePanel = player.activePanel == .lyrics ? nil : .lyrics
+                }
+                .keyboardShortcut(shortcuts.shortcut(for: .toggleLyrics, isGlobal: false).keyboardShortcut)
+
+                Button("播放队列") {
+                    player.activePanel = player.activePanel == .queue ? nil : .queue
+                }
+                .keyboardShortcut(shortcuts.shortcut(for: .toggleQueue, isGlobal: false).keyboardShortcut)
             }
-            .disabled(!menu.showDesktopLyrics)
         }
+
+
     }
 }
 
@@ -246,11 +159,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             recorder.keyDown(with: event)
             return nil
         }
-        // Outside recording, unmodified Esc closes the immersive playback page.
-        if event.keyCode == 53,
-           event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-           PlayerService.shared.showNowPlaying {
-            PlayerService.shared.showNowPlaying = false
+        // Outside recording, unmodified Esc exits full-screen Folia stage first, then closes Now Playing.
+        let cleanModifiers = event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+        if event.keyCode == 53, cleanModifiers {
+            if FoliaStageFullScreenController.shared.isPresented {
+                FoliaStageFullScreenController.shared.close()
+                return nil
+            }
+            if PlayerService.shared.showNowPlaying {
+                PlayerService.shared.showNowPlaying = false
+                return nil
+            }
+        }
+        // In Folia Stage, digit keys 1-9 quickly switch between the 9 signature stages.
+        if cleanModifiers,
+           PlayerService.shared.showNowPlaying,
+           SettingsManager.shared.foliaKineticLyricsEnabled,
+           let chars = event.charactersIgnoringModifiers,
+           let digit = Int(chars),
+           let mode = FoliaStageMode.fromDigitKey(digit) {
+            SettingsManager.shared.foliaStageModeRaw = mode.rawValue
+            ToastCenter.shared.show("\(mode.badgeNumber) · \(mode.displayName)")
             return nil
         }
         return ShortcutManager.shared.handleKeyEvent(event) ? nil : event
@@ -290,12 +219,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 window.deminiaturize(nil)
                 return false
             }
-            // Activate first, then explicitly bring mainWindow (Space 1) to
-            // front so clicking the Dock icon never jumps into the separate
-            // full-screen lyrics Space 2 window.
-            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
         } else if let openMainWindow {
             openMainWindow()
         } else {

@@ -122,9 +122,8 @@ enum AudioCacheError: LocalizedError {
     }
 }
 
-/// Disk-backed, size-bounded audio cache. Completed entries are keyed by track
-/// id, while their metadata preserves the requested quality and the source
-/// the file came from.
+/// One track can have several completed qualities, or an old leased copy
+/// while a replacement is installed. Account by file, not by track.
 actor AudioCache {
     static let shared = AudioCache()
     static let defaultMaximumSizeMB = 500
@@ -136,7 +135,6 @@ actor AudioCache {
     private var clearAfterWrite: Set<UUID> = []
     private struct IndexedEntry {
         var entry: AudioCacheEntry
-        var metadataURL: URL
         var allocatedBytes: Int64
         var modifiedAt: Date
     }
@@ -237,17 +235,9 @@ actor AudioCache {
     /// meets the goal's tier, or one that was the best every source had for
     /// the same goal or a higher one, within `bestLifetime`.
     func entry(for trackID: Int, goal: QualityRace.Goal, now: Date = Date()) throws -> AudioCacheEntry? {
-        let match = try entries(for: trackID)
-            .filter { Self.satisfies($0.metadata, goal: goal, now: now) }
-            .max { lhs, rhs in
-                let lRank = Self.qualityRank(lhs.metadata.servedQuality ?? lhs.metadata.requestedQuality)
-                let rRank = Self.qualityRank(rhs.metadata.servedQuality ?? rhs.metadata.requestedQuality)
-                if lRank != rRank { return lRank < rRank }
-                return lhs.metadata.completedAt < rhs.metadata.completedAt
-            }
-        guard let match else { return nil }
-        try touch(match.fileURL)
-        return match
+        guard let entry = try entries(for: trackID).first(where: { Self.satisfies($0.metadata, goal: goal, now: now) }) else { return nil }
+        try touch(entry.fileURL)
+        return entry
     }
 
     nonisolated static func satisfies(_ metadata: AudioCacheMetadata, goal: QualityRace.Goal,
@@ -284,19 +274,25 @@ actor AudioCache {
     }
 
     private func entries(for trackID: Int) throws -> [AudioCacheEntry] {
-        let map = try ensureIndex()
-        var existing: [AudioCacheEntry] = []
-        for (key, item) in map where item.entry.metadata.trackID == trackID {
-            if fileManager.fileExists(atPath: item.entry.fileURL.path) {
-                existing.append(item.entry)
-            } else {
-                if let removed = index?.removeValue(forKey: key) {
-                    totalIndexedBytes = max(0, totalIndexedBytes - removed.allocatedBytes)
-                }
-                try? removeFileIfPresent(at: item.metadataURL)
+        try ensureDirectories()
+        let contents = try fileManager.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: nil
+        )
+        let legacyName = "\(trackID).json"
+        let prefix = "\(trackID)-"
+        let metadataFiles = contents.filter { url in
+            guard url.pathExtension == "json" else { return false }
+            let name = url.lastPathComponent
+            return name == legacyName || name.hasPrefix(prefix)
+        }
+        var results: [AudioCacheEntry] = []
+        for url in metadataFiles {
+            if let entry = try loadEntry(at: url, trackID: trackID) {
+                results.append(entry)
             }
         }
-        return existing.sorted { $0.metadata.completedAt > $1.metadata.completedAt }
+        return results.sorted { $0.metadata.completedAt > $1.metadata.completedAt }
     }
 
     /// The song's cached copy, for 音源优选 to show; unlike `fallbackEntry`
@@ -312,6 +308,10 @@ actor AudioCache {
         return Set(map.values.map { $0.entry.metadata.trackID })
     }
 
+    func allCompletedEntries() throws -> [AudioCacheEntry] {
+        try completedEntries()
+    }
+
     func retain(_ entry: AudioCacheEntry) -> UUID {
         let leaseID = UUID()
         leases[leaseID] = entry.fileURL
@@ -324,16 +324,6 @@ actor AudioCache {
             try removeCompletedFile(at: fileURL)
         }
         try enforce(maximumBytes: Int64(maximumSizeMB) * 1_000_000)
-    }
-
-    /// Removes a cached entry immediately if unleased, or marks it for automatic
-    /// removal as soon as all active playback/import leases on its file are released.
-    func remove(_ entry: AudioCacheEntry) throws {
-        if leases.values.contains(entry.fileURL) {
-            clearAfterRelease.insert(entry.fileURL)
-        } else {
-            try removeCompletedFile(at: entry.fileURL)
-        }
     }
 
     func beginWrite(
@@ -455,9 +445,6 @@ actor AudioCache {
            let legacyEntry = try loadEntry(at: legacyURL, trackID: session.trackID),
            Self.qualityKey(served: legacyEntry.metadata.servedQuality, requested: legacyEntry.metadata.requestedQuality) == qualityKey {
             try removeFileIfPresent(at: legacyURL)
-            if let removed = index?.removeValue(forKey: legacyURL.lastPathComponent) {
-                totalIndexedBytes = max(0, totalIndexedBytes - removed.allocatedBytes)
-            }
         }
 
         for previousEntry in matchingPrevious where previousEntry.fileURL != finalFileURL {
@@ -465,23 +452,15 @@ actor AudioCache {
                 clearAfterRelease.insert(previousEntry.fileURL)
             } else {
                 try removeFileIfPresent(at: previousEntry.fileURL)
+                forget(previousEntry.fileURL)
             }
         }
         let entry = AudioCacheEntry(fileURL: finalFileURL, metadata: metadata)
         if index != nil {
             let bytes = (try? allocatedSize(of: finalFileURL)) ?? byteCount
             let modDate = (try? modificationDate(of: finalFileURL)) ?? Date()
-            let key = targetMetadataURL.lastPathComponent
-            if let old = index?[key] {
-                totalIndexedBytes -= old.allocatedBytes
-            }
-            index?[key] = IndexedEntry(
-                entry: entry,
-                metadataURL: targetMetadataURL,
-                allocatedBytes: bytes,
-                modifiedAt: modDate
-            )
-            totalIndexedBytes = max(0, totalIndexedBytes + bytes)
+            index?[fileName] = IndexedEntry(entry: entry, allocatedBytes: bytes, modifiedAt: modDate)
+            totalIndexedBytes += bytes
         }
         let leaseID = retain(entry)
         do {
@@ -489,6 +468,7 @@ actor AudioCache {
         } catch {
             print("Audio cache committed a track but could not enforce its size limit: \(error)")
         }
+        if self === Self.shared { Task { @MainActor in StorageBudgetController.shared.requestCheck() } }
         return .retained(entry: entry, leaseID: leaseID)
     }
 
@@ -544,20 +524,15 @@ actor AudioCache {
 
     private func ensureIndex() throws -> [String: IndexedEntry] {
         if let existing = index { return existing }
-        let items = try completedEntries()
+        let entries = try completedEntries()
         var built: [String: IndexedEntry] = [:]
-        built.reserveCapacity(items.count)
+        built.reserveCapacity(entries.count)
         var total: Int64 = 0
-        for (entry, metadataURL) in items {
+        for entry in entries {
             let bytes = (try? allocatedSize(of: entry.fileURL)) ?? entry.metadata.byteCount
             let modDate = (try? modificationDate(of: entry.fileURL)) ?? entry.metadata.completedAt
-            let key = metadataURL.lastPathComponent
-            built[key] = IndexedEntry(
-                entry: entry,
-                metadataURL: metadataURL,
-                allocatedBytes: bytes,
-                modifiedAt: modDate
-            )
+            guard built[entry.metadata.fileName] == nil else { continue }
+            built[entry.metadata.fileName] = IndexedEntry(entry: entry, allocatedBytes: bytes, modifiedAt: modDate)
             total += bytes
         }
         index = built
@@ -575,15 +550,11 @@ actor AudioCache {
         var metadata = entry.metadata
         metadata.bestFor = goal
         metadata.bestCheckedAt = .now
-        let qualityKey = Self.qualityKey(served: metadata.servedQuality, requested: metadata.requestedQuality)
-        let targetURL = index?.first(where: { $0.value.entry.fileURL == entry.fileURL })?.value.metadataURL
-            ?? metadataURL(for: metadata.trackID, qualityKey: qualityKey)
-        try JSONEncoder().encode(metadata).write(to: targetURL, options: .atomic)
-        let key = targetURL.lastPathComponent
-        if var existing = index?[key] {
-            existing.entry = AudioCacheEntry(fileURL: entry.fileURL, metadata: metadata)
-            index?[key] = existing
+        let data = try JSONEncoder().encode(metadata)
+        for record in matchingRecords(for: metadata) {
+            try data.write(to: record, options: .atomic)
         }
+        index?[metadata.fileName]?.entry = AudioCacheEntry(fileURL: entry.fileURL, metadata: metadata)
     }
 
     private func ensureDirectories() throws {
@@ -632,42 +603,14 @@ actor AudioCache {
         return entry
     }
 
-    private func completedEntries() throws -> [(entry: AudioCacheEntry, metadataURL: URL)] {
+    private func completedEntries() throws -> [AudioCacheEntry] {
         try ensureDirectories()
         let cacheContents = try fileManager.contentsOfDirectory(
             at: cacheDirectory,
             includingPropertiesForKeys: [.isDirectoryKey]
         )
         let metadataFiles = cacheContents.filter { $0.pathExtension == "json" }
-        var entriesByPath: [String: (entry: AudioCacheEntry, metadataURL: URL)] = [:]
-
-        func isCanonicalMetadata(_ item: (entry: AudioCacheEntry, metadataURL: URL)) -> Bool {
-            let qualityKey = Self.qualityKey(
-                served: item.entry.metadata.servedQuality,
-                requested: item.entry.metadata.requestedQuality
-            )
-            return item.metadataURL.lastPathComponent == "\(item.entry.metadata.trackID)-\(qualityKey).json"
-        }
-
-        func isLegacyMetadata(_ item: (entry: AudioCacheEntry, metadataURL: URL)) -> Bool {
-            item.metadataURL.lastPathComponent == "\(item.entry.metadata.trackID).json"
-        }
-
-        func prefers(_ candidate: (entry: AudioCacheEntry, metadataURL: URL),
-                     over existing: (entry: AudioCacheEntry, metadataURL: URL)) -> Bool {
-            let candidateCanonical = isCanonicalMetadata(candidate)
-            let existingCanonical = isCanonicalMetadata(existing)
-            if candidateCanonical != existingCanonical {
-                return candidateCanonical
-            }
-            let candidateLegacy = isLegacyMetadata(candidate)
-            let existingLegacy = isLegacyMetadata(existing)
-            if candidateLegacy != existingLegacy {
-                return !candidateLegacy
-            }
-            return candidate.entry.metadata.completedAt > existing.entry.metadata.completedAt
-        }
-
+        var entries: [AudioCacheEntry] = []
         for metadataFile in metadataFiles {
             do {
                 let metadata = try JSONDecoder().decode(
@@ -688,33 +631,19 @@ actor AudioCache {
                     ? true
                     : try fileSize(of: fileURL) == metadata.byteCount
                 guard hasExpectedSize else {
-                    try removeFileIfPresent(at: fileURL)
-                    try removeFileIfPresent(at: metadataFile)
+                    try removeEntry(entry)
                     print("Audio cache removed an incomplete file for track \(metadata.trackID).")
                     continue
                 }
-                let item = (entry: entry, metadataURL: metadataFile)
-                let pathKey = fileURL.standardizedFileURL.path
-                if let existing = entriesByPath[pathKey] {
-                    if prefers(item, over: existing) {
-                        try? removeFileIfPresent(at: existing.metadataURL)
-                        entriesByPath[pathKey] = item
-                    } else {
-                        try? removeFileIfPresent(at: metadataFile)
-                    }
-                } else {
-                    entriesByPath[pathKey] = item
-                }
+                entries.append(entry)
             } catch {
                 try removeFileIfPresent(at: metadataFile)
                 print("Audio cache removed invalid metadata \(metadataFile.lastPathComponent): \(error)")
             }
         }
 
-        let entries = Array(entriesByPath.values)
-
         let protectedFilePaths = Set(
-            entries.map { $0.entry.fileURL.resolvingSymlinksInPath().path }
+            entries.map { $0.fileURL.resolvingSymlinksInPath().path }
                 + leases.values.map { $0.resolvingSymlinksInPath().path }
         )
         for fileURL in cacheContents where fileURL.pathExtension != "json" {
@@ -767,9 +696,7 @@ actor AudioCache {
     private func touch(_ fileURL: URL) throws {
         let now = Date()
         try fileManager.setAttributes([.modificationDate: now], ofItemAtPath: fileURL.path)
-        if let existing = index?.first(where: { $0.value.entry.fileURL == fileURL }) {
-            index?[existing.key]?.modifiedAt = now
-        }
+        index?[fileURL.lastPathComponent]?.modifiedAt = now
     }
 
     private func modificationDate(of fileURL: URL) throws -> Date {
@@ -791,33 +718,69 @@ actor AudioCache {
         try removeCompletedFile(at: entry.fileURL)
     }
 
+    /// An old lease may outlive replacement of the JSON under the same
+    /// quality key. A release must never delete the replacement's record.
+    private func matchingRecords(for metadata: AudioCacheMetadata) -> [URL] {
+        let key = Self.qualityKey(served: metadata.servedQuality, requested: metadata.requestedQuality)
+        let paths = [metadataURL(for: metadata.trackID, qualityKey: key), metadataURL(for: metadata.trackID)]
+        return paths.filter { path in
+            guard let data = try? Data(contentsOf: path),
+                  let value = try? JSONDecoder().decode(AudioCacheMetadata.self, from: data) else { return false }
+            return value.fileName == metadata.fileName && value.trackID == metadata.trackID
+        }
+    }
+
+    private func forget(_ url: URL) {
+        if let old = index?.removeValue(forKey: url.lastPathComponent) {
+            totalIndexedBytes = max(0, totalIndexedBytes - old.allocatedBytes)
+        }
+    }
+
     private func removeCompletedFile(at fileURL: URL) throws {
         try removeFileIfPresent(at: fileURL)
-        let targetPath = fileURL.standardizedFileURL.path
-        if let currentIndex = index {
-            let matches = currentIndex.filter { $0.value.entry.fileURL.standardizedFileURL.path == targetPath }
-            for (key, item) in matches {
-                try removeFileIfPresent(at: item.metadataURL)
-                if let removed = index?.removeValue(forKey: key) {
-                    totalIndexedBytes = max(0, totalIndexedBytes - removed.allocatedBytes)
-                }
-            }
+        if let item = index?[fileURL.lastPathComponent] {
+            forget(fileURL)
+            for record in matchingRecords(for: item.entry.metadata) { try removeFileIfPresent(at: record) }
             return
         }
-        guard fileManager.fileExists(atPath: cacheDirectory.path) else { return }
-        let metadataFiles = try fileManager.contentsOfDirectory(
-            at: cacheDirectory,
-            includingPropertiesForKeys: nil
-        ).filter { $0.pathExtension == "json" }
-        for metadataFile in metadataFiles {
-            guard let data = try? Data(contentsOf: metadataFile),
+        let metadataFiles = try fileManager.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil)
+        for record in metadataFiles where record.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: record),
                   let metadata = try? JSONDecoder().decode(AudioCacheMetadata.self, from: data),
-                  let completedURL = try? completedFileURL(for: metadata),
-                  completedURL.standardizedFileURL.path == targetPath else {
-                continue
-            }
-            try removeFileIfPresent(at: metadataFile)
+                  metadata.fileName == fileURL.lastPathComponent else { continue }
+            try removeFileIfPresent(at: record)
         }
+    }
+
+    /// Only already indexed, completed files can be evicted. Building the
+    /// regular index here would run its orphan recovery on unverified files.
+    func trimForBudget(bytes: Int64, sparing trackIDs: Set<Int>, now: Date = Date()) -> Bool {
+        guard bytes > 0, let index, let root = StorageBudgetDirectory(cacheDirectory) else { return false }
+        let protected = trackIDs.union(activeWrites.values.map(\.trackID))
+        let cutoff = now.addingTimeInterval(-600)
+        var freed: Int64 = 0
+        for item in index.values.sorted(by: { $0.modifiedAt < $1.modifiedAt }) {
+            guard !Task.isCancelled, freed < bytes else { break }
+            let entry = item.entry, metadata = entry.metadata
+            let prefix = "\(metadata.trackID)-"
+            let stem = entry.fileURL.deletingPathExtension().lastPathComponent
+            guard !protected.contains(metadata.trackID), !leases.values.contains(entry.fileURL),
+                  item.modifiedAt < cutoff, stem.hasPrefix(prefix),
+                  UUID(uuidString: String(stem.dropFirst(prefix.count))) != nil,
+                  let audio = root.entry(metadata.fileName), audio.modified < cutoff, audio.bytes > 0 else { continue }
+            let key = Self.qualityKey(served: metadata.servedQuality, requested: metadata.requestedQuality)
+            let names = ["\(metadata.trackID)-\(key).json", "\(metadata.trackID).json"]
+            let records = names.compactMap(root.entry).filter { record in
+                guard let data = root.readMetadata(record),
+                      let value = try? JSONDecoder().decode(AudioCacheMetadata.self, from: data) else { return false }
+                return value.fileName == metadata.fileName && value.trackID == metadata.trackID
+            }
+            guard !records.isEmpty, root.remove(audio) else { continue }
+            forget(entry.fileURL)
+            freed += audio.bytes
+            for record in records where root.remove(record) { freed += record.bytes }
+        }
+        return freed > 0
     }
 
     private func removePartialFile(at fileURL: URL) throws {

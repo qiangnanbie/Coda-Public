@@ -197,17 +197,11 @@ public final class PerformanceMonitor {
             ? Double(reading.energyNanojoules - last.energyNanojoules) / 1e9 : nil
         let player = PlayerService.shared
         let spectrum = AudioSpectrum.shared
-        #if os(macOS)
-        let nowPlayingOpen = player.showNowPlaying || DesktopFullScreenPlayerWindowController.shared.isOpen
-        #else
-        let nowPlayingOpen = player.showNowPlaying
-        #endif
         return Delta(end: now, wall: wall, cpu: max(0, reading.cpu - last.cpu), gpu: gpu, energy: energy,
                      wakeups: Double(reading.wakeups &- last.wakeups), memory: Self.memoryFootprint(),
                      threads: usage, playing: player.isPlaying,
-                     spectrum: spectrum.tapState == .tapped && spectrum.isLive
-                         && AudioSpectrum.isSamplingEnabled && AudioSpectrum.hasActiveConsumers,
-                     nowPlaying: nowPlayingOpen)
+                     spectrum: spectrum.tapState == .tapped && spectrum.isLive,
+                     nowPlaying: player.showNowPlaying)
     }
 
     private func alertIfBusy(_ delta: Delta) {
@@ -404,7 +398,7 @@ public final class PerformanceMonitor {
                 name = withUnsafeBytes(of: extended.pth_name) { bytes in
                     String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
                 }
-                if name.isEmpty { name = "系统工作池" }
+                if name.isEmpty { name = "未命名线程" }
             }
             result.append(ThreadTime(id: identifier.thread_id, name: name, seconds: seconds))
         }
@@ -589,6 +583,12 @@ enum FrameMeter {
 private final class ScrollFrameMeter: NSObject {
     static let shared = ScrollFrameMeter()
     private var link: CADisplayLink?
+    /// Duty-cycle scroll FPS telemetry: sample at most one 1.5s burst every 30s
+    /// so everyday 120Hz scrolling avoids permanent main-thread CADisplayLink + lock overhead.
+    private var lastBurstStartedAt: CFTimeInterval = -1000
+    private var activeBurstStartedAt: CFTimeInterval = 0
+    private let burstDuration: CFTimeInterval = 1.5
+    private let burstCooldown: CFTimeInterval = 30.0
     #if os(iOS)
     private var observer: CFRunLoopObserver?
     #else
@@ -604,9 +604,11 @@ private final class ScrollFrameMeter: NSObject {
                 if activity == .entry { ScrollFrameMeter.shared.begin() } else { ScrollFrameMeter.shared.end() }
             }
         }
-        CFRunLoopAddObserver(CFRunLoopGetMain(), observer,
-                             CFRunLoopMode(RunLoop.Mode.tracking.rawValue as CFString))
-        self.observer = observer
+        if let observer {
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer,
+                                 CFRunLoopMode(RunLoop.Mode.tracking.rawValue as CFString))
+            self.observer = observer
+        }
         #else
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(liveScrollStarted),
@@ -630,12 +632,16 @@ private final class ScrollFrameMeter: NSObject {
 
     private func begin() {
         guard link == nil else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastBurstStartedAt >= burstCooldown else { return }
         #if os(iOS)
         let link = CADisplayLink(target: self, selector: #selector(step(_:)))
         #else
         guard let screen = NSScreen.main else { return }
         let link = screen.displayLink(target: self, selector: #selector(step(_:)))
         #endif
+        lastBurstStartedAt = now
+        activeBurstStartedAt = now
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -649,6 +655,9 @@ private final class ScrollFrameMeter: NSObject {
 
     @objc private func step(_ link: CADisplayLink) {
         FrameMeter.record("滚动", link: link)
+        if CACurrentMediaTime() - activeBurstStartedAt >= burstDuration {
+            end()
+        }
     }
 }
 
@@ -680,8 +689,10 @@ private final class MainRunLoopWatch: @unchecked Sendable {
                                                               order) { [unowned self] _, activity in
                 self.handle(activity)
             }
-            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
-            observers.append(observer!)
+            if let observer {
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+                observers.append(observer)
+            }
         }
         awoke = CACurrentMediaTime()
     }

@@ -1,26 +1,9 @@
-import Combine
 import SwiftUI
 
 // MARK: - Lyrics panel
 
-/// Observes only lyrics & track identity so playback-clock updates never rebuild
-/// the scrolling mini lyrics list at 10–30 Hz.
-@MainActor
-private final class LyricsPanelModel: ObservableObject {
-    @Published private(set) var lyrics: ParsedLyrics?
-    @Published private(set) var trackID: Int?
-
-    init() {
-        let player = PlayerService.shared
-        lyrics = player.lyrics
-        trackID = player.currentTrack?.id
-        player.$lyrics.removeDuplicates().assign(to: &$lyrics)
-        player.$currentTrack.map(\.?.id).removeDuplicates().assign(to: &$trackID)
-    }
-}
-
 struct LyricsPanel: View {
-    @StateObject private var model = LyricsPanelModel()
+    @EnvironmentObject private var player: PlayerService
     @ObservedObject private var lyricsCursor = PlayerService.shared.lyricsCursor
     @EnvironmentObject private var settings: SettingsManager
 
@@ -36,8 +19,7 @@ struct LyricsPanel: View {
         .frame(width: 320)
         .frame(maxHeight: .infinity)
         .blocksTouchPassThrough(in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
-        // Non-interactive glass avoids per-mouse-move hover spotlight redraws while scrolling.
-        .compatGlass(interactive: false, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
+        .compatGlass(interactive: true, in: RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Theme.Radius.panel, style: .continuous)
@@ -50,7 +32,7 @@ struct LyricsPanel: View {
             VStack(alignment: .leading, spacing: Theme.Spacing.micro) {
                 Text("歌词")
                     .font(Theme.Typography.cardTitle)
-                if let contributor = model.lyrics?.contributor {
+                if let contributor = player.lyrics?.contributor {
                     Text("贡献者：\(contributor)")
                         .font(Theme.Typography.caption)
                         .foregroundStyle(.tertiary)
@@ -58,28 +40,15 @@ struct LyricsPanel: View {
             }
             Spacer()
             Button {
-                PlayerService.shared.activePanel = nil
+                player.activePanel = nil
             } label: {
-                #if os(iOS)
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(.primary.opacity(0.08), in: Circle())
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
-                    .padding(-6)
-                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
-                    .contentShape(Circle())
-                #endif
             }
             .buttonStyle(.pressable)
-            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -87,20 +56,14 @@ struct LyricsPanel: View {
 
     @ViewBuilder
     private var content: some View {
-        if let lyrics = model.lyrics, !lyrics.isEmpty {
+        if let lyrics = player.lyrics, !lyrics.isEmpty {
             ScrollViewReader { proxy in
                 ScrollView(showsIndicators: false) {
                     LazyVStack(alignment: .leading, spacing: Theme.Spacing.component) {
                         Color.clear.frame(height: 120)
                         ForEach(lyrics.lines) { line in
-                            LyricsPanelRow(
-                                line: line,
-                                isActive: lyricsCursor.activeIndices.contains(line.id),
-                                annotation: settings.lyricsAnnotation,
-                                showTranslation: settings.showLyricsTranslation
-                            )
-                            .equatable()
-                            .id(line.id)
+                            lyricLine(line, isActive: lyricsCursor.activeIndices.contains(line.id))
+                                .id(line.id)
                         }
                         Color.clear.frame(height: 160)
                     }
@@ -117,7 +80,7 @@ struct LyricsPanel: View {
                 .onAppear {
                     adoptCursor(proxy: proxy)
                 }
-                .onChange(of: model.trackID) { _ in
+                .onChange(of: player.currentTrack?.id) { _ in
                     activeIndex = nil
                     proxy.scrollTo(0, anchor: .top)
                 }
@@ -129,9 +92,9 @@ struct LyricsPanel: View {
                     }
                 }
             }
-        } else if model.lyrics?.isInstrumental == true {
+        } else if player.lyrics?.isInstrumental == true {
             EmptyStateView(icon: "music.quarternote.3", title: "纯音乐", subtitle: "请欣赏")
-        } else if model.trackID != nil {
+        } else if player.hasCurrentTrack {
             VStack(spacing: Theme.Spacing.control) {
                 ProgressView().controlSize(.small)
                 Text("歌词加载中…")
@@ -157,48 +120,38 @@ struct LyricsPanel: View {
             proxy.scrollTo(index, anchor: .center)
         }
     }
-}
 
-private struct LyricsPanelRow: View, Equatable {
-    let line: LyricLine
-    let isActive: Bool
-    let annotation: LyricsAnnotation
-    let showTranslation: Bool
-
-    var body: some View {
+    private func lyricLine(_ line: LyricLine, isActive: Bool) -> some View {
         Button {
-            let player = PlayerService.shared
             player.seek(to: line.time - player.lyricsTimeOffset)
         } label: {
             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                if annotation == .romaji, let romaji = line.romaji {
+                if settings.lyricsAnnotation == .romaji, let romaji = line.romaji {
                     Text(romaji)
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: isActive ? 12 : 11))
+                        .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
-                // Keep a single stable font across active/inactive states so line
-                // wrapping never reflows or snaps `.medium -> .bold`; use a clear
-                // GPU scale (1.0 vs 0.82) + opacity contrast for crisp hierarchy.
                 LyricText(
                     line: line,
-                    size: 17,
-                    weight: .semibold,
-                    color: .primary
+                    size: isActive ? 16 : 14,
+                    weight: isActive ? .bold : .medium,
+                    // Core Text needs a resolved colour, so the hierarchical
+                    // styles the other rows use are spelled out here.
+                    color: isActive ? .primary : .secondary
                 )
-                if showTranslation, let translation = line.translation {
+                if settings.showLyricsTranslation, let translation = line.translation {
                     Text(translation)
-                        .font(.system(size: 13.5))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: isActive ? 13 : 12))
+                        .foregroundStyle(isActive ? AnyShapeStyle(.secondary) : AnyShapeStyle(.tertiary))
                 }
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
-            .opacity(isActive ? 1.0 : 0.36)
-            .scaleEffect(isActive ? 1.0 : 0.82, anchor: .leading)
+            .opacity(isActive ? 1 : 0.72)
         }
         .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.28), value: isActive)
+        .animation(.spring(response: 0.4, dampingFraction: 0.8), value: isActive)
     }
 }
 
@@ -213,52 +166,69 @@ struct QueuePanel: View {
     @EnvironmentObject private var player: PlayerService
     @ObservedObject private var history = LocalPlaybackHistory.shared
     @State private var selectedTab: QueueTab = .upcoming
+    @State private var locateTrigger = 0
 
     var body: some View {
         let upcoming = player.upcomingTracks
-        VStack(spacing: 0) {
-            header(upcomingCount: upcoming.count)
-            Picker("", selection: $selectedTab) {
-                ForEach(QueueTab.allCases, id: \.self) { tab in
-                    Text(tab.rawValue).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, Theme.Spacing.component)
-            .padding(.bottom, Theme.Spacing.small)
-            Divider().opacity(0.3)
-            if selectedTab == .upcoming {
-                if let current = player.currentTrack {
-                    ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
-                            PlaybackHandoffList()
-                                .padding(.bottom, Theme.Spacing.small)
-                            sectionLabel("正在播放")
-                            QueueRow(track: current, isCurrent: true)
-
-                            if !upcoming.isEmpty {
-                                sectionLabel("即将播放")
-                                    .padding(.top, Theme.Spacing.control)
-                                ForEach(Array(upcoming.prefix(100).enumerated()),
-                                        id: \.offset) { index, track in
-                                    QueueRow(track: track, isCurrent: false, upcomingIndex: index)
-                                }
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                header(upcomingCount: upcoming.count) {
+                    if let current = player.currentTrack {
+                        selectedTab = .upcoming
+                        locateTrigger &+= 1
+                        TrackLocateCoordinator.shared.pulse(trackID: current.id)
+                        Task { @MainActor in
+                            await Task.yield()
+                            withAnimation(.easeInOut(duration: 0.3)) {
+                                proxy.scrollTo("queue-current-track", anchor: .top)
                             }
                         }
-                        .padding(Theme.Spacing.control)
-                    }
-                } else {
-                    ScrollView(showsIndicators: false) {
-                        VStack(spacing: Theme.Spacing.control) {
-                            PlaybackHandoffList()
-                            EmptyStateView(icon: "list.bullet", title: "播放队列是空的",
-                                           subtitle: "播放一些音乐吧")
-                        }
-                        .padding(Theme.Spacing.control)
                     }
                 }
-            } else {
-                historyContent
+                Picker("", selection: $selectedTab) {
+                    ForEach(QueueTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, Theme.Spacing.component)
+                .padding(.bottom, Theme.Spacing.small)
+                Divider().opacity(0.3)
+                if selectedTab == .upcoming {
+                    if let current = player.currentTrack {
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: Theme.Spacing.micro) {
+                                PlaybackHandoffList()
+                                    .padding(.bottom, Theme.Spacing.small)
+                                sectionLabel("正在播放")
+                                QueueRow(track: current, isCurrent: true)
+                                    .id("queue-current-track")
+                                    .overlay { TrackLocateHighlightOverlay(trackID: current.id) }
+
+                                if !upcoming.isEmpty {
+                                    sectionLabel("即将播放")
+                                        .padding(.top, Theme.Spacing.control)
+                                    ForEach(Array(upcoming.prefix(100).enumerated()),
+                                            id: \.offset) { index, track in
+                                        QueueRow(track: track, isCurrent: false, upcomingIndex: index)
+                                    }
+                                }
+                            }
+                            .padding(Theme.Spacing.control)
+                        }
+                    } else {
+                        ScrollView(showsIndicators: false) {
+                            VStack(spacing: Theme.Spacing.control) {
+                                PlaybackHandoffList()
+                                EmptyStateView(icon: "list.bullet", title: "播放队列是空的",
+                                               subtitle: "播放一些音乐吧")
+                            }
+                            .padding(Theme.Spacing.control)
+                        }
+                    }
+                } else {
+                    historyContent
+                }
             }
         }
         .frame(width: 340)
@@ -305,39 +275,36 @@ struct QueuePanel: View {
         }
     }
 
-    private func header(upcomingCount: Int) -> some View {
+    private func header(upcomingCount: Int, onLocate: @escaping () -> Void) -> some View {
         HStack {
             Text("播放队列")
                 .font(Theme.Typography.cardTitle)
-            Text(selectedTab == .upcoming
-                 ? "\(upcomingCount + (player.hasCurrentTrack ? 1 : 0)) 首"
-                 : "\(history.records.count) 首")
+            Text(selectedTab == .upcoming ? "\(upcomingCount + (player.hasCurrentTrack ? 1 : 0)) 首" : "\(history.records.count) 首")
                 .font(Theme.Typography.caption)
                 .foregroundStyle(.tertiary)
             Spacer()
+            if player.currentTrack != nil {
+                Button(action: onLocate) {
+                    Image(systemName: "scope")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.accent)
+                        .frame(width: 22, height: 22)
+                        .background(Theme.accent.opacity(0.12), in: Circle())
+                }
+                .buttonStyle(.pressable)
+                .help("定位到当前播放的歌曲")
+                .accessibilityLabel("定位到当前播放的歌曲")
+            }
             Button {
                 player.activePanel = nil
             } label: {
-                #if os(iOS)
-                Image(systemName: "xmark")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28, height: 28)
-                    .background(.primary.opacity(0.08), in: Circle())
-                    .frame(width: 40, height: 40)
-                    .contentShape(Circle())
-                    .padding(-6)
-                #else
                 Image(systemName: "xmark")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
                     .frame(width: 22, height: 22)
                     .background(.primary.opacity(0.06), in: Circle())
-                    .contentShape(Circle())
-                #endif
             }
             .buttonStyle(.pressable)
-            .accessibilityLabel("关闭")
         }
         .padding(.horizontal, Theme.Spacing.component)
         .padding(.vertical, Theme.Spacing.component)
@@ -359,21 +326,11 @@ private struct QueueRow: View {
 
     private var player: PlayerService { .shared }
     @State private var isHovering = false
-    @ObservedObject private var downloadState: TrackDownloadState
-
-    init(track: Track, isCurrent: Bool, upcomingIndex: Int? = nil) {
-        self.track = track
-        self.isCurrent = isCurrent
-        self.upcomingIndex = upcomingIndex
-        _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
-    }
-
-    private var needsNetwork: Bool { !isCurrent && downloadState.needsNetwork }
 
     var body: some View {
         HStack(spacing: Theme.Spacing.small) {
             Button {
-                guard !isCurrent, !needsNetwork else { return }
+                guard !isCurrent else { return }
                 if let upcomingIndex { player.jumpToUpcoming(at: upcomingIndex, matching: track.id) }
                 else { player.jumpTo(track) }
             } label: {
@@ -396,10 +353,6 @@ private struct QueueRow: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .opacity(needsNetwork ? 0.38 : 1)
-            .saturation(needsNetwork ? 0.25 : 1)
-            .disabled(needsNetwork)
-            .allowsHitTesting(!needsNetwork)
 
             #if os(macOS)
             TrackDownloadButton(track: track, isVisible: isHovering)

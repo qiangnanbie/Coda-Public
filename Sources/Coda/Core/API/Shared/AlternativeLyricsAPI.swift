@@ -104,13 +104,10 @@ extension LyricsSource {
     /// song is only worth saying when the user picked that source; automatic
     /// loads on every track change stay quiet about it.
     func failureToast(for error: Error, userInitiated: Bool, keptLyrics: Bool) -> String? {
-        guard userInitiated else { return nil }
         guard (error as? AlternativeLyricsAPI.Failure) == .noMatch else {
-            if ConnectivityFailure.matches(error) {
-                return String(localized: "当前无网络连接，无法获取歌词")
-            }
             return String(localized: "\(title)：\(error.localizedDescription)")
         }
+        guard userInitiated else { return nil }
         if self == .automatic { return String(localized: "未找到这首歌的同步歌词") }
         return keptLyrics
             ? String(localized: "\(title)没有这首歌的歌词，已保留当前歌词")
@@ -178,7 +175,8 @@ enum AlternativeLyricsAPI {
                           onUpdate: (@Sendable (LyricsSelection) async -> Void)? = nil,
                           onChecked: SourceCheck? = nil,
                           loader: @escaping @Sendable (LyricsSource) async throws -> [LyricsCandidate]) async throws -> LyricsSelection {
-        let scoredResults = await withTaskGroup(of: (LyricsSource, [LyricsCandidate]?).self) { group in
+        struct ProviderResult { let source: LyricsSource; let candidates: [LyricsCandidate]? }
+        let results = await withTaskGroup(of: ProviderResult.self) { group in
             for source in providers {
                 group.addTask {
                     // nil: the provider failed or ran out of time.
@@ -192,28 +190,26 @@ enum AlternativeLyricsAPI {
                         }
                         let first = await race.next() ?? nil
                         race.cancelAll()
-                        return (source, first)
+                        return ProviderResult(source: source, candidates: first)
                     }
                 }
             }
-            var scored: [LyricsMatching.ScoredCandidate] = []
+            var all: [LyricsCandidate] = []
             var previousSource: LyricsSource?
-            for await (source, candidates) in group {
-                guard let candidates else { continue }
-                let batch = candidates.compactMap { LyricsMatching.evaluate($0, for: track) }
+            for await result in group {
+                guard let candidates = result.candidates else { continue }
+                all.append(contentsOf: candidates)
                 guard !Task.isCancelled else { continue }
-                await onChecked?(source, LyricsMatching.bestScored(batch) != nil)
-                guard !batch.isEmpty else { continue }
-                scored.append(contentsOf: batch)
-                if let best = LyricsMatching.bestScored(scored), best.source != previousSource {
+                await onChecked?(result.source, LyricsMatching.best(candidates, for: track) != nil)
+                if let best = LyricsMatching.best(all, for: track), best.source != previousSource {
                     previousSource = best.source
                     await onUpdate?(best)
                 }
             }
-            return scored
+            return all
         }
         try Task.checkCancellation()
-        guard let selection = LyricsMatching.bestScored(scoredResults) else { throw Failure.noMatch }
+        guard let selection = LyricsMatching.best(results, for: track) else { throw Failure.noMatch }
         return selection
     }
 

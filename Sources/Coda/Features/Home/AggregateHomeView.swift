@@ -2,6 +2,102 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Focused Home-tab settings slice so unrelated SettingsManager mutations never
+/// invalidate `AggregateHomeView` or its featured shelf.
+@MainActor
+private final class HomeLayoutPreferences: ObservableObject {
+    static let shared = HomeLayoutPreferences()
+    @Published private(set) var enhancedFeaturesEnabled: Bool
+    @Published private(set) var compactFeaturedCards: Bool
+    @Published private(set) var hideHomePlaylistsAndRadios: Bool
+    @Published private(set) var featuredCardOrder: [String]
+
+    private init() {
+        let s = SettingsManager.shared
+        enhancedFeaturesEnabled = s.enhancedFeaturesEnabled
+        compactFeaturedCards = s.compactFeaturedCards
+        hideHomePlaylistsAndRadios = s.hideHomePlaylistsAndRadios
+        featuredCardOrder = s.featuredCardOrder
+        s.$enhancedFeaturesEnabled.removeDuplicates().assign(to: &$enhancedFeaturesEnabled)
+        s.$compactFeaturedCards.removeDuplicates().assign(to: &$compactFeaturedCards)
+        s.$hideHomePlaylistsAndRadios.removeDuplicates().assign(to: &$hideHomePlaylistsAndRadios)
+        s.$featuredCardOrder.removeDuplicates().assign(to: &$featuredCardOrder)
+    }
+}
+
+/// Isolated leaf view for the Chorus quick-preview chip so 1Hz countdown ticks
+/// only update this tiny pill instead of re-diffing the entire featured card shelf.
+private struct ChorusQuickToggleChip: View {
+    @ObservedObject private var chorusLocator = ChorusLocatorService.shared
+    @StateObject private var chorusPrefs = ChorusChipPrefs()
+
+    @MainActor
+    private final class ChorusChipPrefs: ObservableObject {
+        @Published private(set) var previewEnabled: Bool
+        @Published private(set) var previewDuration: Int
+
+        init() {
+            let s = SettingsManager.shared
+            previewEnabled = s.chorusPreviewModeEnabled
+            previewDuration = s.chorusPreviewDurationSeconds
+            s.$chorusPreviewModeEnabled.removeDuplicates().assign(to: &$previewEnabled)
+            s.$chorusPreviewDurationSeconds.removeDuplicates().assign(to: &$previewDuration)
+        }
+    }
+
+    var body: some View {
+        let enabled = chorusPrefs.previewEnabled
+        let remaining = chorusLocator.previewRemainingSeconds
+        let dur = chorusPrefs.previewDuration
+        let labelText: String = {
+            if enabled, let rem = remaining, chorusLocator.isPreviewCountdownActive {
+                return "高潮速听 · \(rem)s"
+            }
+            return enabled ? "高潮连播 · \(dur == 60 ? "1分钟" : "\(dur)s")" : "高潮速听 \(dur == 60 ? "1分钟" : "\(dur)s")"
+        }()
+        let pillLabel = HStack(spacing: 4) {
+            Image(systemName: "flame.fill")
+                .font(.system(size: 11, weight: .bold))
+            Text(labelText)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+        .foregroundStyle(enabled ? .white : Theme.accent)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(
+            enabled ? Theme.accent : Theme.accent.opacity(0.13),
+            in: Capsule()
+        )
+
+        Group {
+            #if os(iOS)
+            Menu {
+                ChorusQuickMenuItems(player: PlayerService.shared, includeJumpToChorus: false)
+            } label: {
+                pillLabel
+            } primaryAction: {
+                chorusLocator.toggleChorusPreviewMode(in: PlayerService.shared)
+            }
+            .menuOrder(.fixed)
+            #else
+            Button {
+                chorusLocator.toggleChorusPreviewMode(in: PlayerService.shared)
+            } label: {
+                pillLabel
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                ChorusQuickMenuItems(player: PlayerService.shared, includeJumpToChorus: false)
+            }
+            #endif
+        }
+        .help("一键开启/关闭高潮速听连播（右键或长按可快速切换时长）")
+        .accessibilityLabel(enabled ? "关闭高潮速听连播，长按切换时长" : "开启高潮速听连播，长按切换时长")
+    }
+}
+
 /// Recommendations of every enabled platform on one page.
 struct AggregateHomeView: View {
     private var phoneLayout = PhonePageLayout()
@@ -9,6 +105,7 @@ struct AggregateHomeView: View {
     @ObservedObject private var mode = AggregateMode.shared
     @StateObject private var model = AggregateHomeModel.shared
     @ObservedObject private var accounts = MusicAccountManager.shared
+    @ObservedObject private var layoutPrefs = HomeLayoutPreferences.shared
 
     private var providerKey: String {
         mode.browsingProviders.map { "\($0.rawValue):\(mode.userID(of: $0) ?? "")" }.joined(separator: "|")
@@ -31,19 +128,27 @@ struct AggregateHomeView: View {
                     if mode.browsingProviders.isEmpty {
                         emptyPage
                     } else {
-                        AggregateFeaturedRow(slots: slots, resetKey: providerKey)
-                            .equatable()
-                            .pageSection(kind: "home-featured", estimatedHeight: FeaturedCard.height)
-                            .pageHeaderTopPadding(8)
+                        if layoutPrefs.compactFeaturedCards {
+                            AggregateFeaturedRow(slots: slots, resetKey: providerKey)
+                                .equatable()
+                        } else {
+                            AggregateFeaturedRow(slots: slots, resetKey: providerKey)
+                                .equatable()
+                                .pageSection(kind: "home-featured", estimatedHeight: 380)
+                        }
                         AggregateRoamingBannerCard()
                             .padding(.horizontal, phoneLayout.contentInset)
                             .pageSection(kind: "home-aggregate-roaming", estimatedHeight: 72)
                         // One flat list, one view per section: platforms that expand into a
                         // changing number of rows make the lazy stack lose track of its rows.
-                        ForEach(AggregateSection.all(in: model.homes, featured: featured)) { section in
+                        ForEach(AggregateSection.all(
+                            in: model.homes,
+                            featured: featured,
+                            hidePlaylistsAndRadios: layoutPrefs.enhancedFeaturesEnabled && layoutPrefs.hideHomePlaylistsAndRadios
+                        )) { section in
                             AggregateSectionView(section: section)
                                 .equatable()
-                                .pageSection(kind: section.kind, estimatedHeight: 260)
+                                .pageSection(kind: section.kind, estimatedHeight: section.estimatedHeight)
                         }
                     }
                     PlayerClearanceSpacer()
@@ -55,7 +160,8 @@ struct AggregateHomeView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .environment(\.denseTrackRows, true)
-        .background(Theme.LikedMusic.background(colorScheme))
+        .environment(\.isRecommendationSurface, true)
+        .background(CustomBackgroundPageSurface(fallback: Theme.LikedMusic.background(colorScheme), clearsOnMac: true))
         .appTabRootNavigationTitle(String(localized: "推荐"))
         .task(id: likedKey) {
             for home in model.homes { await home.loadSuggestions(force: false) }
@@ -75,25 +181,7 @@ struct AggregateHomeView: View {
     }
 }
 
-/// Focused Home-tab settings slice so unrelated `SettingsManager` mutations never
-/// invalidate `AggregateHomeView` or its featured shelf.
-@MainActor
-private final class HomeLayoutPreferences: ObservableObject {
-    static let shared = HomeLayoutPreferences()
-    @Published private(set) var compactFeaturedCards: Bool
-    @Published private(set) var featuredCardOrder: [String]
-
-    private init() {
-        let s = SettingsManager.shared
-        compactFeaturedCards = s.compactFeaturedCards
-        featuredCardOrder = s.featuredCardOrder
-        s.$compactFeaturedCards.removeDuplicates().assign(to: &$compactFeaturedCards)
-        s.$featuredCardOrder.removeDuplicates().assign(to: &$featuredCardOrder)
-    }
-}
-
-/// 「专属精选推荐」: one row of cards across all platforms (tall cards, or a
-/// horizontal row of compact squares when the small-square mode is on).
+/// 「专属精选推荐」: one row of tall cards across all platforms.
 private struct AggregateFeaturedRow: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.rawSlots == rhs.rawSlots && lhs.resetKey == rhs.resetKey
@@ -121,17 +209,17 @@ private struct AggregateFeaturedRow: View, Equatable {
         slots.compactMap { $0.feature?.id }
     }
 
-    /// Square side for the compact horizontal mode (~3 cards visible on iPhone).
-    private let compactSide: CGFloat = 108
-
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.control) {
             HStack(spacing: 8) {
                 Text("专属精选推荐")
-                    .font(Theme.Typography.sectionTitle.weight(.semibold))
+                    .font(Theme.Typography.sectionTitle.bold())
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 4)
-                if !layoutPrefs.featuredCardOrder.isEmpty {
+                if layoutPrefs.enhancedFeaturesEnabled {
+                    ChorusQuickToggleChip()
+                }
+                if layoutPrefs.enhancedFeaturesEnabled && !layoutPrefs.featuredCardOrder.isEmpty {
                     Button("恢复排序") {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             SettingsManager.shared.resetFeaturedCardOrder()
@@ -145,12 +233,11 @@ private struct AggregateFeaturedRow: View, Equatable {
             .padding(.horizontal, phoneLayout.contentInset)
 
             if layoutPrefs.compactFeaturedCards {
-                compactSquareRow
+                compactSquareGrid
             } else {
                 tallHorizontalRow
             }
         }
-        .compatScrollClipDisabled()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("aggregateFeaturedRow")
     }
@@ -163,6 +250,7 @@ private struct AggregateFeaturedRow: View, Equatable {
             LazyHStack(spacing: Theme.Spacing.control) {
                 ForEach(slots.prefix(visibleCount)) { slot in
                     if let feature = slot.feature {
+                        #if os(iOS)
                         AggregateFeatureCard(feature: feature, compact: false)
                             .equatable()
                             .opacity(draggedFeatureID == feature.id ? 0.55 : 1)
@@ -187,8 +275,17 @@ private struct AggregateFeaturedRow: View, Equatable {
                             .contextMenu {
                                 featuredOrderContextMenu(for: feature)
                             }
+                        #else
+                        // On macOS, `.onDrag` intercepts subsequent clicks on cards inside a horizontal ScrollView.
+                        // Keep full reordering in the right-click context menu so every click opens reliably.
+                        AggregateFeatureCard(feature: feature, compact: false)
+                            .equatable()
+                            .contextMenu {
+                                featuredOrderContextMenu(for: feature)
+                            }
+                        #endif
                     } else {
-                        SkeletonView(cornerRadius: Theme.Radius.featured)
+                        SkeletonView(cornerRadius: Theme.Radius.cover)
                             .frame(width: FeaturedCard.width, height: FeaturedCard.height)
                             .accessibilityElement(children: .ignore)
                             .accessibilityLabel("正在加载推荐卡片")
@@ -202,54 +299,54 @@ private struct AggregateFeaturedRow: View, Equatable {
         .compatScrollClipDisabled()
     }
 
-    /// Compact small-square mode, scrolled horizontally.
-    private var compactSquareRow: some View {
-        let side = compactSide
-        return HorizontalPagingScrollView(itemCount: slots.count, resetKey: resetKey,
-                                          pageSize: 10, horizontalInset: phoneLayout.contentInset,
-                                          spacing: Theme.Spacing.control,
-                                          paginatesLocally: false) { visibleCount in
-            LazyHStack(spacing: Theme.Spacing.control) {
-                ForEach(slots.prefix(visibleCount)) { slot in
-                    if let feature = slot.feature {
-                        AggregateFeatureCard(feature: feature, compact: true)
-                            .equatable()
-                            .frame(width: side, height: side)
-                            .opacity(draggedFeatureID == feature.id ? 0.55 : 1)
-                            .onDrag {
-                                draggedFeatureID = feature.id
-                                return NSItemProvider(object: feature.id as NSString)
-                            }
-                            .onDrop(
-                                of: [UTType.text],
-                                delegate: FeaturedCardReorderDropDelegate(
-                                    targetID: feature.id,
-                                    draggedID: $draggedFeatureID,
-                                    lastReorderStamp: $lastReorderStamp,
-                                    currentIDs: { loadedFeatureIDs },
-                                    onMove: { from, to, ids in
-                                        withAnimation(.spring(duration: 0.25)) {
-                                            SettingsManager.shared.moveFeaturedCard(draggedID: from, toTargetID: to, currentIDs: ids)
-                                        }
+    private var compactSquareGrid: some View {
+        #if os(iOS)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 3)
+        #else
+        let columns = [GridItem(.adaptive(minimum: 112, maximum: 140), spacing: 12)]
+        #endif
+        return LazyVGrid(columns: columns, spacing: 10) {
+            ForEach(slots) { slot in
+                if let feature = slot.feature {
+                    #if os(iOS)
+                    AggregateFeatureCard(feature: feature, compact: true)
+                        .equatable()
+                        .opacity(draggedFeatureID == feature.id ? 0.55 : 1)
+                        .onDrag {
+                            draggedFeatureID = feature.id
+                            return NSItemProvider(object: feature.id as NSString)
+                        }
+                        .onDrop(
+                            of: [UTType.text],
+                            delegate: FeaturedCardReorderDropDelegate(
+                                targetID: feature.id,
+                                draggedID: $draggedFeatureID,
+                                lastReorderStamp: $lastReorderStamp,
+                                currentIDs: { loadedFeatureIDs },
+                                onMove: { from, to, ids in
+                                    withAnimation(.spring(duration: 0.25)) {
+                                        SettingsManager.shared.moveFeaturedCard(draggedID: from, toTargetID: to, currentIDs: ids)
                                     }
-                                )
+                                }
                             )
-                            .contextMenu {
-                                featuredOrderContextMenu(for: feature)
-                            }
-                    } else {
-                        SkeletonView(cornerRadius: 15)
-                            .frame(width: side, height: side)
-                            .accessibilityElement(children: .ignore)
-                            .accessibilityLabel("正在加载推荐卡片")
-                    }
+                        )
+                        .contextMenu {
+                            featuredOrderContextMenu(for: feature)
+                        }
+                    #else
+                    AggregateFeatureCard(feature: feature, compact: true)
+                        .equatable()
+                        .contextMenu {
+                            featuredOrderContextMenu(for: feature)
+                        }
+                    #endif
+                } else {
+                    SkeletonView(cornerRadius: 15)
+                        .aspectRatio(1, contentMode: .fit)
                 }
             }
-            .frame(height: side)
-        } placeholder: {
-            EmptyView()
         }
-        .compatScrollClipDisabled()
+        .padding(.horizontal, phoneLayout.contentInset)
     }
 
     @ViewBuilder
@@ -296,7 +393,9 @@ private struct AggregateFeaturedRow: View, Equatable {
 }
 
 private struct AggregateFeatureCard: View, Equatable {
-    static func == (lhs: Self, rhs: Self) -> Bool { lhs.feature == rhs.feature && lhs.compact == rhs.compact }
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.feature == rhs.feature && lhs.compact == rhs.compact
+    }
 
     let feature: AggregateFeature
     var compact: Bool = false
@@ -324,17 +423,15 @@ private struct AggregateFeatureCard: View, Equatable {
                                  caption: feature.caption, detail: feature.detail, hidesMark: isHovering)
                 }
             }
-            #if os(macOS)
-            // Inside the label, so the button scales with its card.
-            .overlay(alignment: .topTrailing) { if !compact { playButton } }
-            #endif
+            .contentShape(RoundedRectangle(cornerRadius: compact ? 15 : Theme.Radius.cover, style: .continuous))
         }
         // FeaturedCard already carries its own shared cached shadow.
         .buttonStyle(InteractiveCardStyle(showShadow: false))
-        #if os(iOS)
-        // On iOS a button inside another's label may lose its taps.
-        .overlay(alignment: .topTrailing) { if !compact { playButton } }
-        #endif
+        // Keep playButton outside the outer Button label on both macOS and iOS so
+        // hover transitions never nest buttons or break subsequent clicks.
+        .overlay(alignment: .topTrailing) {
+            if !compact { playButton }
+        }
         .scrollAwareHover(perform: hover)
         .onDisappear {
             hoverExit?.cancel()
@@ -382,9 +479,9 @@ private struct AggregateFeatureCard: View, Equatable {
         case .qishuiScene: player.playQishuiScene(.defaultRecommendation)
         case .open:
             if !feature.tracks.isEmpty {
-                player.play(tracks: feature.tracks, source: .none)
+                player.play(tracks: feature.tracks, source: .none, isRecommendation: true)
             } else if let id = feature.playlistID {
-                player.play(context: .playlist(id: id, name: feature.headline))
+                player.play(context: .playlist(id: id, name: feature.headline), isRecommendation: true)
             }
         }
     }
@@ -420,7 +517,6 @@ private struct FeaturedCardReorderDropDelegate: DropDelegate {
     }
 }
 
-/// Compact square card used by the home 「专属精选推荐」 small-square mode.
 private struct CompactFeaturedSquareCard: View {
     let provider: MusicProvider
     let coverURL: URL?
@@ -517,8 +613,18 @@ private struct AggregateSection: Identifiable, Equatable {
     /// Qishui's listening modes, every platform's songs, then playlists, then albums and artists.
     /// `featured` playlists already have a card in the first row.
     @MainActor
-    static func all(in homes: [AggregateProviderHome], featured: Set<Int>) -> [AggregateSection] {
-        let sections = homes.flatMap { modules(of: $0, featured: featured) }
+    static func all(
+        in homes: [AggregateProviderHome],
+        featured: Set<Int>,
+        hidePlaylistsAndRadios: Bool = false
+    ) -> [AggregateSection] {
+        var sections = homes.flatMap { modules(of: $0, featured: featured) }
+        if hidePlaylistsAndRadios {
+            sections.removeAll { section in
+                if case .playlists = section.content { return true }
+                return false
+            }
+        }
         return (0...4).flatMap { group in sections.filter { $0.group == group } }
     }
 
@@ -531,6 +637,15 @@ private struct AggregateSection: Identifiable, Equatable {
         case .playlists: return "home-playlists"
         case .albums: return "home-albums"
         case .artists: return "home-artists"
+        }
+    }
+
+    var estimatedHeight: CGFloat {
+        switch content {
+        case .scenes: return 498
+        case .failure: return 120
+        case .loading, .songs: return 240
+        case .playlists, .albums, .artists: return 260
         }
     }
 
@@ -577,8 +692,6 @@ private struct AggregateSection: Identifiable, Equatable {
                 } else {
                     content = discovery.loadingSlots.contains(slot) && discovery.isLoading ? .loading(title: home.provider.homeTitle(for: slot)) : nil
                 }
-            case .discovery(.radios):
-                content = nil
             case .discovery(let slot):
                 content = shelves[slot].map { .playlists($0, slot: slot) }
             }
@@ -650,7 +763,7 @@ private struct AggregateSectionView: View, Equatable {
                 NavigationLink(value: Destination.album(album.id)) {
                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384), title: album.name,
                                   subtitle: album.artistName, size: HomeLayout.coverSize,
-                                  cornerRadius: HomeLayout.coverCornerRadius)
+                                  cornerRadius: HomeLayout.coverCornerRadius, reservesTitleSpace: true)
                 }
                 .buttonStyle(.interactiveCard)
             }
@@ -781,11 +894,6 @@ struct AggregatePageView: View {
         }
     }
 
-    private var isArtistsPage: Bool {
-        if case .artists = page { return true }
-        return false
-    }
-
     private var grid: some View {
         ScenePreservingScrollView {
             VStack(alignment: .leading, spacing: Theme.Spacing.component) {
@@ -793,7 +901,7 @@ struct AggregatePageView: View {
                     PlatformMark(provider: page.provider, size: 32)
                     Text(page.title).font(Theme.Typography.detailTitle).lineLimit(1)
                 }
-                CardGrid(compactColumns: isArtistsPage ? 3 : 2) { cards }
+                CardGrid { cards }
                 PlayerClearanceSpacer()
             }
             .padding(.horizontal, Theme.Layout.contentInset)
@@ -836,11 +944,8 @@ private struct AggregateSongsPage: View {
     let home: AggregateProviderHome?
     let tracks: [Track]
     @State private var filter = ""
-    @AppStorage("sort.aggregateSongs") private var sort: MusicLibrarySort = .original
+    @State private var sort: MusicLibrarySort = .original
     @State private var searchFocused = false
-    @State private var showSearch = false
-    private var phoneLayout = PhonePageLayout()
-    private var usesPhoneHeader: Bool { phoneLayout.isEnabled }
     private let player = PlayerService.shared
 
     init(page: AggregatePage, home: AggregateProviderHome?, tracks: [Track]) {
@@ -894,26 +999,19 @@ private struct AggregateSongsPage: View {
                 MusicTrackPanel(
                     tracks: displayed,
                     showsLikeButton: true,
-                    showsAlbumSubtitle: !usesPhoneHeader,
-                    showsMoreMenu: true,
                     recommendationContext: isDaily && page.provider.supports(.recommendationFeedback) ? .daily : nil,
                     onRecommendationReduced: { home?.replaceDaily($0, with: $1) }
                 )
             }
         }
-        #if os(iOS)
-        .environment(\.hidesTopScrollEdgeGlass, usesPhoneHeader)
-        .environment(\.delaysTopScrollBlurUntilHeroExits, usesPhoneHeader)
-        .ignoresSafeArea(edges: usesPhoneHeader ? .top : [])
-        #endif
         .loadingCrossfade(isLoading)
+        .environment(\.isRecommendationSurface, true)
         .phoneCoverFlow(title: page.title, tracks: tracks, isLoading: isLoading && error == nil, cover: nil, source: .none, context: nil)
-        .musicLibraryArtworkBackground(tracks.first?.album.picUrl)
+        .modifier(DetailArtworkBackground(artworkURL: tracks.first?.album.picUrl))
         .musicLibraryNavigationTitle(page.title, enabled: true)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         .scrollDismissesKeyboard(.interactively)
-        .modifier(DetailSearchOverlayModifier(enabled: usesPhoneHeader, isPresented: $showSearch, text: $filter, prompt: String(localized: "在推荐中搜索")))
         #endif
     }
 
@@ -926,50 +1024,29 @@ private struct AggregateSongsPage: View {
             metadataText: [String(localized: "\(tracks.count) 首歌曲"), isDaily ? page.provider.descriptor.dailySongsRefreshNote : nil]
                 .compactMap { $0 }.joined(separator: " · "),
             filter: $filter, searchFocused: $searchFocused,
-            searchPlaceholder: String(localized: "在推荐中搜索"),
-            fullBleedArtwork: true,
-            showsInlineSearch: false,
-            scrollBlurStyle: .album
+            searchPlaceholder: String(localized: "在推荐中搜索")
         ) {
             PlaylistPrimaryActions(
                 isSaved: false, canSave: false, canPlay: !displayed.isEmpty, isSaving: false,
                 onToggleSaved: {},
-                onPlayAll: { player.play(tracks: displayed, source: .none) },
-                onShufflePlay: { player.playShuffled(tracks: displayed, source: .none) },
+                onPlayAll: { player.play(tracks: displayed, source: .none, isRecommendation: true) },
                 showsSaveButton: false
             ) {
                 Menu {
-                    #if os(iOS)
-                    if usesPhoneHeader {
-                        Button {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                showSearch = true
+                    Menu {
+                        Picker("排序方式", selection: $sort) {
+                            ForEach(MusicLibrarySort.allCases, id: \.self) { order in
+                                Text(LocalizedStringKey(order.rawValue)).tag(order)
                             }
-                        } label: {
-                            Label("在推荐中搜索", systemImage: "magnifyingglass")
                         }
-                    }
-                    #endif
-                    aggregateMoreMenuItems
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
+                    DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
+                                             name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
                 } label: { PlaylistMoreLabel() }
-                .tint(.primary)
                 .accessibilityLabel("更多操作")
             }
         }
-    }
-
-    @ViewBuilder
-    private var aggregateMoreMenuItems: some View {
-        Menu {
-            Picker("排序方式", selection: $sort) {
-                ForEach(MusicLibrarySort.allCases, id: \.self) { order in
-                    Text(LocalizedStringKey(order.rawValue)).tag(order)
-                }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-        } label: { Label("排序方式", systemImage: "arrow.up.arrow.down") }
-        DownloadCollectionButton(tracks: tracks, owner: "aggregate:\(page):\(SidebarResources.dailyPeriod())",
-                                 name: page.title, enabled: !tracks.isEmpty, menuPresentation: true)
     }
 }

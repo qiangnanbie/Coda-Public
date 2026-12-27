@@ -8,48 +8,9 @@ import SwiftUI
 @MainActor
 final class TabVisibility {
     let isVisible = CurrentValueSubject<Bool, Never>(true)
-    #if os(macOS)
-    static let neverPublisher: AnyPublisher<Void, Never> = Empty<Void, Never>().eraseToAnyPublisher()
-    private let purgeIdleSubject = PassthroughSubject<Void, Never>()
-    private let restoreSubject = PassthroughSubject<Void, Never>()
-    /// Emitted once after a tab has remained hidden continuously for the idle window,
-    /// allowing heavy child views (like `CachedAsyncImage`) to drop strong pixel
-    /// references while preserving the view hierarchy, navigation stack, and scroll state.
-    let purgeIdleContent: AnyPublisher<Void, Never>
-    /// Emitted only when a previously purged tab becomes visible again.
-    let restoreContent: AnyPublisher<Void, Never>
-    private var purgeWorkItem: DispatchWorkItem?
-    private var didPurgeWhileHidden = false
-
-    init() {
-        purgeIdleContent = purgeIdleSubject.eraseToAnyPublisher()
-        restoreContent = restoreSubject.eraseToAnyPublisher()
-    }
-    #endif
 
     func set(_ visible: Bool) {
-        guard isVisible.value != visible else { return }
-        isVisible.send(visible)
-        #if os(macOS)
-        purgeWorkItem?.cancel()
-        purgeWorkItem = nil
-        if visible {
-            if didPurgeWhileHidden {
-                didPurgeWhileHidden = false
-                restoreSubject.send()
-            }
-        } else {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isVisible.value, !self.didPurgeWhileHidden else { return }
-                self.didPurgeWhileHidden = true
-                self.purgeIdleSubject.send()
-            }
-            purgeWorkItem = work
-            // Wait past rapid back-and-forth tab switches so frequent switching
-            // triggers zero image reloads while idle background tabs shed memory.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 12, execute: work)
-        }
-        #endif
+        if isVisible.value != visible { isVisible.send(visible) }
     }
 }
 
@@ -161,19 +122,54 @@ private struct MixCloud {
 
     @MainActor private static var images: [MusicProvider: [CGImage?]] = [:]
 
-    /// A quarter pixel per point is plenty for edges this soft.
+    /// Pure CoreGraphics radial-gradient soft ellipse — renders in <1ms with zero SwiftUI
+    /// `ImageRenderer` or `CIGaussianBlur` main-thread stalls (eliminates 500ms+ home hangs).
     @MainActor
     static func images(of provider: MusicProvider) -> [CGImage?] {
         if let images = images[provider] { return images }
         let palette = provider.palette
-        let rendered = all.map { cloud in
-            let renderer = ImageRenderer(
-                content: Ellipse().fill(palette[cloud.color].opacity(cloud.opacity))
-                    .frame(width: cloud.size.width, height: cloud.size.height)
-                    .blur(radius: cloud.blur)
-                    .frame(width: cloud.bounds.width, height: cloud.bounds.height))
-            renderer.scale = 0.25
-            return renderer.cgImage
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let rendered = all.map { cloud -> CGImage? in
+            let scale: CGFloat = 0.25
+            let pw = max(8, Int((cloud.bounds.width * scale).rounded(.up)))
+            let ph = max(8, Int((cloud.bounds.height * scale).rounded(.up)))
+            guard let ctx = CGContext(
+                data: nil,
+                width: pw,
+                height: ph,
+                bitsPerComponent: 8,
+                bytesPerRow: pw * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            let base = PlatformColor(palette[cloud.color]).cgColor
+            let comps = base.components ?? [0.5, 0.5, 0.5, 1]
+            let r = comps.count >= 3 ? comps[0] : comps[0]
+            let g = comps.count >= 3 ? comps[1] : comps[0]
+            let b = comps.count >= 3 ? comps[2] : comps[0]
+            let alpha = CGFloat(cloud.opacity)
+            let colors = [
+                CGColor(colorSpace: colorSpace, components: [r, g, b, alpha])!,
+                CGColor(colorSpace: colorSpace, components: [r, g, b, alpha * 0.52])!,
+                CGColor(colorSpace: colorSpace, components: [r, g, b, 0])!,
+            ] as CFArray
+            let locations: [CGFloat] = [0.0, 0.45, 1.0]
+            guard let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) else {
+                return nil
+            }
+            ctx.saveGState()
+            ctx.translateBy(x: CGFloat(pw) * 0.5, y: CGFloat(ph) * 0.5)
+            ctx.scaleBy(x: CGFloat(pw) * 0.5, y: CGFloat(ph) * 0.5)
+            ctx.drawRadialGradient(
+                gradient,
+                startCenter: .zero,
+                startRadius: 0,
+                endCenter: .zero,
+                endRadius: 1.0,
+                options: [.drawsBeforeStartLocation]
+            )
+            ctx.restoreGState()
+            return ctx.makeImage()
         }
         images[provider] = rendered
         return rendered
@@ -238,9 +234,10 @@ private final class MixCloudsView: PlatformView {
         // place, so resuming never jumps. The published values arrive before
         // they are stored, hence the main queue.
         MainWindowVisibility.shared.$isVisible.removeDuplicates().map { _ in }
-            .merge(with: MainWindowVisibility.shared.$isActive.removeDuplicates().map { _ in },
-                   PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
-                   NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in })
+            .merge(with: PlayerService.shared.$showNowPlaying.removeDuplicates().map { _ in },
+                   SettingsManager.shared.$lowPowerMode.removeDuplicates().map { _ in },
+                   NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).map { _ in },
+                   NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification).map { _ in })
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in MainActor.assumeIsolated { self?.updateFlow() } }
             .store(in: &observers)
@@ -305,8 +302,6 @@ private final class MixCloudsView: PlatformView {
         }
     }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); windowChanged() }
-    override func viewDidHide() { super.viewDidHide(); updateFlow() }
-    override func viewDidUnhide() { super.viewDidUnhide(); updateFlow() }
     #else
     override func layoutSubviews() { super.layoutSubviews(); placeClouds() }
     override func didMoveToWindow() { super.didMoveToWindow(); windowChanged() }
@@ -369,18 +364,7 @@ private final class MixCloudsView: PlatformView {
         macScrollSettle = nil
         scrolling = false
         offscreen = window != nil && !bounds.isEmpty && visibleRect.isEmpty
-        guard let window else { return }
-        for name in [
-            NSWindow.didChangeOcclusionStateNotification,
-            NSWindow.didMiniaturizeNotification,
-            NSWindow.didDeminiaturizeNotification
-        ] {
-            macScrollObservers.append(center.addObserver(
-                forName: name, object: window, queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.updateFlow() }
-            })
-        }
+        guard window != nil else { return }
         var ancestor = superview
         while let view = ancestor {
             if let scroll = view as? NSScrollView {
@@ -462,16 +446,16 @@ private final class MixCloudsView: PlatformView {
         #else
         let ancestorHidden = false
         #endif
-        guard provider != nil, window != nil, !ancestorHidden, !reduceMotion, !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+        let thermalWarm = ProcessInfo.processInfo.thermalState == .serious || ProcessInfo.processInfo.thermalState == .critical
+        guard provider != nil, window != nil, !ancestorHidden, !reduceMotion,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              !SettingsManager.shared.lowPowerMode,
+              !thermalWarm else {
             stopFlow()
             return
         }
         #if os(macOS)
-        let windowVisible = window?.isVisible == true
-            && window?.isMiniaturized == false
-            && window?.occlusionState.contains(.visible) == true
-        let still = scrolling || offscreen || !isTabVisible || !windowVisible
-            || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
+        let still = scrolling || offscreen || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #else
         let still = scrolling || !isTabVisible || !MainWindowVisibility.shared.isVisible || PlayerService.shared.showNowPlaying
         #endif

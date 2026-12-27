@@ -27,7 +27,7 @@ final class SyncService: ObservableObject {
     @Published private(set) var directoryName: String?
     @Published private(set) var resumingDeviceID: UUID?
 
-    private let repository = SyncRepository()
+    private let repository: SyncRepository
     private let defaults: UserDefaults
     // Exists only after the persistent device identity has been loaded.
     private var revisionClock: SyncRevisionClock?
@@ -70,6 +70,7 @@ final class SyncService: ObservableObject {
     }
 
     init(
+        repository: SyncRepository = SyncRepository(),
         defaults: UserDefaults,
         accounts: SyncSource<SyncedAccount> = .empty,
         plugins: SyncSource<SyncedPlugin> = .empty,
@@ -82,6 +83,7 @@ final class SyncService: ObservableObject {
         periodicRefreshSleep: @escaping @Sendable () async throws -> Void = {
             try await Task.sleep(for: .seconds(20))
         }) {
+        self.repository = repository
         self.defaults = defaults
         accountSync = CollectionSync(domain: .accounts, source: accounts, defaults: defaults)
         pluginSync = CollectionSync(domain: .plugins, source: plugins, defaults: defaults)
@@ -205,10 +207,14 @@ final class SyncService: ObservableObject {
             let identity = try await deviceIdentity()
             guard connectionID == activeConnectionID else { return }
             revisionClock = SyncRevisionClock(defaults: defaults, deviceID: identity, deviceName: deviceName)
-            let bookmark = try await repository.connect(to: directory, connectionID: activeConnectionID)
+            let bookmark = try await withTimeout(seconds: 15) {
+                try await self.repository.connect(to: directory, connectionID: activeConnectionID)
+            }
             guard connectionID == activeConnectionID else { return }
             defaults.set(bookmark, forKey: Keys.bookmark)
-            try await activateConnection(activeConnectionID)
+            try await withTimeout(seconds: 15) {
+                try await self.activateConnection(activeConnectionID)
+            }
         } catch {
             guard connectionID == activeConnectionID else { return }
             connected = false
@@ -348,32 +354,64 @@ final class SyncService: ObservableObject {
     /// another device is lost.
     func uploadNow() async -> Bool {
         await runManually(.upload) {
-            lastPublishedPlayback = nil
-            preferencesSync.forcePublication()
-            pluginSync.forcePublication()
-            accountSync.forcePublication()
-            await synchronizeNow(refreshing: [])
+            self.lastPublishedPlayback = nil
+            self.preferencesSync.forcePublication()
+            self.pluginSync.forcePublication()
+            self.accountSync.forcePublication()
+            await self.synchronizeNow(refreshing: [])
         }
     }
 
     /// Takes in what the other devices published, then publishes this one's changes.
     func syncNow() async -> Bool {
         await runManually(.sync) {
-            pluginSync.retryRejected()
-            accountSync.retryRejected()
-            await synchronizeNow()
+            self.pluginSync.retryRejected()
+            self.accountSync.retryRejected()
+            await self.synchronizeNow()
         }
     }
 
-    private func runManually(_ activity: ManualActivity, _ work: () async -> Void) async -> Bool {
+    private func runManually(_ activity: ManualActivity, _ work: @escaping () async -> Void) async -> Bool {
         guard enabled, connected, manualActivity == nil else { return false }
         manualActivity = activity
         defer { manualActivity = nil }
         RunLog.info(.sync, activity == .upload ? "手动上传" : "手动同步")
-        await work()
+        do {
+            try await withTimeout(seconds: 15) {
+                await work()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return false
+        }
         guard enabled, connected, errorMessage == nil else { return false }
         recordSuccess(always: true)
         return true
+    }
+
+    private func withTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        operation: @escaping @MainActor () async throws -> T
+    ) async throws -> T {
+        let timeoutNanos = UInt64(max(1, seconds) * 1_000_000_000)
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNanos)
+                throw NSError(
+                    domain: "CodaLocalSync",
+                    code: -1001,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "同步文件夹响应超时（可能是云盘尚未下载完成），建议改用上方「本地导出 / 导入」直接备份恢复。"
+                    ]
+                )
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
     }
 
     /// At most once a minute for automatic rounds: views observe this.
@@ -536,12 +574,7 @@ final class SyncService: ObservableObject {
 
     // The event value is used directly: @Published emits before isPlaying changes.
     func updatePeriodicRefreshTask(isPlaying: Bool) {
-        #if os(iOS)
-        let shouldRunPeriodicRefresh = foreground
-        #else
-        let shouldRunPeriodicRefresh = foreground || isPlaying
-        #endif
-        guard shouldRunPeriodicRefresh, enabled, connected else {
+        guard foreground || isPlaying, enabled, connected else {
             periodicRefreshTask?.cancel()
             periodicRefreshTask = nil
             return
@@ -568,10 +601,6 @@ final class SyncService: ObservableObject {
                 guard let self, self.enabled, self.connected, self.connectionID == activeConnectionID,
                     self.foreground || PlayerService.shared.isPlaying
                 else { return }
-                if let ownDeviceID = self.revisionClock?.deviceID.uuidString,
-                    url.pathComponents.contains(ownDeviceID) {
-                    return
-                }
                 let affectedDomains: Set<SyncRepository.Domain>
                 if url.lastPathComponent == "Packages" || url.deletingLastPathComponent().lastPathComponent == "Packages" {
                     affectedDomains = [.plugins]

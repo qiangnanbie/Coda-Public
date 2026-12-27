@@ -58,6 +58,8 @@ let package = Package(
                 // BeatNet, precompiled with `xcrun coremlcompiler compile` from
                 // MeloX's BeatNetBDA.mlpackage (CC BY 4.0, ThirdPartyNotices/BeatNet.md).
                 .copy("Core/Player/AutoMix/BeatNet"),
+                .copy("Core/Recognition/AudioFingerprint"),
+                .copy("Features/Player/FoliaStageBundle"),
             ],
             swiftSettings: [
                 .swiftLanguageMode(.v5),

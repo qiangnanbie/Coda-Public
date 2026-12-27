@@ -77,7 +77,7 @@ struct CollectionsView: View {
 
     var body: some View {
         wall
-        .background(trackLayout.background)
+        .background(CustomBackgroundPageSurface(fallback: trackLayout.background, clearsOnMac: true))
         .musicLibraryNavigationTitle(String(localized: "我的收藏"), enabled: false)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -217,13 +217,8 @@ struct CollectionsView: View {
             ForEach(albums) { album in
                 let item = page.version(of: album)
                 Button { open(album.id) } label: {
-                    #if os(iOS)
                     AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
-                                  cornerRadius: Theme.Radius.compactCover)
-                    #else
-                    AlbumWallCard(album: item, fallbackCover: album.shown.picUrl, providers: album.providers,
-                                  cornerRadius: Theme.Radius.cover)
-                    #endif
+                                  cornerRadius: phoneLayout.isEnabled ? 16 : Theme.Radius.cover)
                 }
                 .buttonStyle(.interactiveCard)
                 .contextMenu {
@@ -240,7 +235,7 @@ struct CollectionsView: View {
     }
 
     private var artistWall: some View {
-        CardGrid(minWidth: 140, fixedColumnWidth: false, compactColumns: 3) {
+        CardGrid(minWidth: 140, fixedColumnWidth: false) {
             ForEach(artists) { artist in
                 let item = page.version(of: artist)
                 Button { openDestination(.artist(item.id)) } label: {
@@ -347,24 +342,12 @@ struct LibrarySectionView: View {
                     EmptyStateView(icon: "square.stack", title: "暂无内容")
                         .frame(maxWidth: .infinity, minHeight: 300)
                 } else {
-                    #if os(iOS)
-                    let coverRadius = Theme.Radius.compactCover
-                    let compactCols = 3
-                    let gridMinWidth: CGFloat = 140
-                    let gridFixedWidth = false
-                    #else
-                    let coverRadius = Theme.Radius.cover
-                    let compactCols = section == .artists ? 3 : 2
-                    let gridMinWidth: CGFloat = Theme.Layout.cardSize
-                    let gridFixedWidth = true
-                    #endif
-                    CardGrid(minWidth: gridMinWidth, fixedColumnWidth: gridFixedWidth, compactColumns: compactCols) {
+                    CardGrid {
                         switch section {
                         case .createdPlaylists, .subscribedPlaylists:
                             ForEach(playlists) { playlist in
                                 NavigationLink(value: Destination.playlist(playlist.id)) {
-                                    PlaylistCoverCard(playlist: playlist, cornerRadius: coverRadius,
-                                                      badge: account.provider,
+                                    PlaylistCoverCard(playlist: playlist, badge: account.provider,
                                                       badgeLabel: String(localized: "\(playlist.trackCount) 首"))
                                 }.buttonStyle(.interactiveCard)
                             }
@@ -372,15 +355,13 @@ struct LibrarySectionView: View {
                             ForEach(account.likedAlbums) { album in
                                 NavigationLink(value: Destination.album(album.id)) {
                                     CoverCardBody(coverURL: album.picUrl?.resizedImageURL(384),
-                                                  title: album.name, subtitle: album.artistName,
-                                                  cornerRadius: coverRadius)
+                                                  title: album.name, subtitle: album.artistName)
                                 }.buttonStyle(.interactiveCard)
                             }
                         case .artists:
                             ForEach(account.likedArtists) { artist in
                                 NavigationLink(value: Destination.artist(artist.id)) {
                                     ProfileDetailArtistCardBody(artist: artist)
-                                        .frame(maxWidth: .infinity)
                                 }.buttonStyle(.interactiveCard)
                             }
                         }

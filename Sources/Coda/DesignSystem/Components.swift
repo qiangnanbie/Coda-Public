@@ -113,21 +113,12 @@ extension View {
 struct SectionHeader: View {
     let title: LocalizedStringKey
     var subtitle: String?
-    #if os(iOS)
-    var isCollapsed: Bool = false
-    var onToggleCollapse: (() -> Void)? = nil
-    #endif
     var action: (() -> Void)?
 
     @State private var isHovering = false
 
     var body: some View {
-        #if os(iOS)
-        let alignment: VerticalAlignment = onToggleCollapse != nil ? .center : .firstTextBaseline
-        #else
-        let alignment: VerticalAlignment = .firstTextBaseline
-        #endif
-        HStack(alignment: alignment, spacing: Theme.Spacing.small) {
+        HStack(alignment: .firstTextBaseline, spacing: Theme.Spacing.small) {
             if let action {
                 Button(action: action) {
                     HStack(spacing: Theme.Spacing.tight) {
@@ -147,36 +138,12 @@ struct SectionHeader: View {
                 Text(title)
                     .font(Theme.Typography.sectionTitle.weight(.semibold))
             }
-            #if os(iOS)
-            Spacer()
-            HStack(spacing: 0) {
-                if let subtitle {
-                    Text(subtitle)
-                        .font(Theme.Typography.secondary.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-                if let onToggleCollapse {
-                    Button(action: onToggleCollapse) {
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .rotationEffect(.degrees(isCollapsed ? 0 : 180))
-                            .frame(width: 28, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.pressable)
-                    .padding(.trailing, -8)
-                    .accessibilityLabel(isCollapsed ? String(localized: "展开") : String(localized: "收起"))
-                }
-            }
-            #else
             if let subtitle {
                 Text(subtitle)
                     .font(Theme.Typography.secondary)
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            #endif
         }
         // Usually sits right above a horizontal shelf; see aboveHorizontalScroller.
         .aboveHorizontalScroller()
@@ -295,16 +262,12 @@ enum NowPlayingSliderStyle {
 /// Shared drawing only; each control keeps its own playback/system-volume interaction.
 struct PlayerSliderRail: View {
     var fraction: Double
-    var bufferedFraction: Double? = nil
     var axis: Axis = .horizontal
     var fillColor: Color = .white
-    var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
     var thumbDiameter: CGFloat = NowPlayingSliderStyle.draggingThumbDiameter
     var showsThumb = false
-    var animatesValue = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         GeometryReader { geometry in
@@ -312,27 +275,17 @@ struct PlayerSliderRail: View {
             let length = max(0, horizontal ? geometry.size.width : geometry.size.height)
             let value = fraction.isFinite ? min(max(fraction, 0), 1) : 0
             let filledLength = length * value
-            let showsBuffer = bufferedFraction.map { $0.isFinite && $0 > 0 } ?? false
-            let bufferedValue = bufferedFraction.flatMap { $0.isFinite ? min(max($0, 0), 1) : nil } ?? 0
-            let bufferedLength = length * bufferedValue
             let thickness = trackHeight
             ZStack(alignment: horizontal ? .leading : .bottom) {
-                ZStack(alignment: horizontal ? .leading : .bottom) {
-                    trackColor
-                    if showsBuffer {
-                        (bufferedColor ?? fillColor.opacity(0.32))
-                            .frame(width: horizontal ? bufferedLength : thickness,
-                                   height: horizontal ? thickness : bufferedLength)
-                            .animation(.linear(duration: 0.16), value: bufferedValue)
-                    }
-                    fillColor
-                        .frame(width: horizontal ? filledLength : thickness,
-                               height: horizontal ? thickness : filledLength)
-                        .animation(animatesValue && !reduceMotion ? .easeOut(duration: 0.16) : nil, value: value)
-                }
-                .frame(width: horizontal ? length : thickness,
-                       height: horizontal ? thickness : length)
-                .clipShape(Capsule())
+                Capsule()
+                    .fill(trackColor)
+                    .frame(width: horizontal ? length : thickness,
+                           height: horizontal ? thickness : length)
+                Capsule()
+                    .fill(fillColor)
+                    .frame(width: horizontal ? filledLength : thickness,
+                           height: horizontal ? thickness : filledLength)
+                    .opacity(value > 0 ? 1 : 0)
                 Circle()
                     .fill(.white)
                     .frame(width: thumbDiameter, height: thumbDiameter)
@@ -355,13 +308,10 @@ struct PlayerSliderRail: View {
 /// Shared rail, hit testing, drag mapping and pointer feedback for every player slider.
 struct PlayerSlider: View {
     var fraction: Double
-    var bufferedFraction: Double? = nil
     var axis: Axis = .horizontal
     var fillColor: Color = .white
-    var bufferedColor: Color? = nil
     var trackColor: Color = .white.opacity(NowPlayingSliderStyle.trackOpacity)
     var trackHeight: CGFloat = NowPlayingSliderStyle.trackHeight
-    var animatesExternalChanges = false
     var onChanged: (Double) -> Void
     var onEnded: (Double) -> Void = { _ in }
     var onCancelled: () -> Void = { }
@@ -374,13 +324,11 @@ struct PlayerSlider: View {
     var body: some View {
         GeometryReader { geometry in
             PlayerSliderRail(
-                fraction: fraction, bufferedFraction: bufferedFraction, axis: axis,
-                fillColor: fillColor, bufferedColor: bufferedColor, trackColor: trackColor,
+                fraction: fraction, axis: axis, fillColor: fillColor, trackColor: trackColor,
                 trackHeight: trackHeight,
                 thumbDiameter: isDragging ? NowPlayingSliderStyle.draggingThumbDiameter
                     : NowPlayingSliderStyle.hoveringThumbDiameter,
-                showsThumb: isDragging || isHovering,
-                animatesValue: animatesExternalChanges && !isDragging
+                showsThumb: isDragging || isHovering
             )
             .contentShape(Rectangle())
             #if os(macOS)
@@ -407,11 +355,12 @@ struct PlayerSlider: View {
                 )
             }
             #else
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .local)
                     .updating($gestureIsActive) { _, active, _ in active = true }
                     .onChanged { value in
                         guard acceptedGesture || CGRect(origin: .zero, size: geometry.size)
+                            .insetBy(dx: -12, dy: -14)
                             .contains(value.startLocation),
                               let fraction = fraction(at: value.location, size: geometry.size) else { return }
                         acceptedGesture = true
@@ -533,13 +482,20 @@ struct PlayerArtworkFrame: ViewModifier {
     }
 }
 
-/// Outline star for available subscriptions; filled star when selected.
+/// Lucide star for available subscriptions; native checkmark when selected.
 struct CollectionStarIcon: View {
     let isSelected: Bool
 
     var body: some View {
-        Image(systemName: isSelected ? "star.fill" : "star")
-            .transaction { $0.animation = nil }
+        if isSelected {
+            Image(systemName: "checkmark")
+        } else {
+            Image("CollectionStar")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 24, height: 24)
+
+        }
     }
 }
 

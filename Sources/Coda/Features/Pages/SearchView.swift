@@ -329,9 +329,15 @@ struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
+    @ObservedObject private var history = SearchHistoryStore.shared
+    @AppStorage(HostFeature.searchHistory.key) private var historyEnabled = true
+    @AppStorage(HostFeature.suggestions.key) private var suggestionsEnabled = true
     @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var player: PlayerService
+    @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
+    @State private var showSongRecognition = false
     @FocusState private var searchFocused: Bool
     @Binding private var focusRequested: Bool
     #if os(iOS)
@@ -346,7 +352,10 @@ struct SearchView: View {
 
     var body: some View {
         searchPage
+        .background(CustomBackgroundPageSurface(fallback: Theme.LikedMusic.background(colorScheme), clearsOnMac: true))
         .onSubmit(of: .search) {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { history.record(trimmed) }
             session.setQuery(searchText)
             #if os(iOS)
             if UIDevice.current.userInterfaceIdiom == .pad, iPadChrome == .legacy {
@@ -357,21 +366,40 @@ struct SearchView: View {
         .onChange(of: searchText) { newValue in
             session.setQuery(newValue)
         }
+        #if os(iOS)
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("完成") {
+                    dismissSearchKeyboard()
+                }
+                .fontWeight(.semibold)
+            }
+        }
+        #endif
         .appTabRootNavigationTitle(searchText.isEmpty
-                                ? String(localized: "搜索")
+                                ? String(localized: "探索")
                                 : String(localized: "搜索：\(searchText)"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
-        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(suggestionsEnabled):\(searchText)") {
             searchKeywords = []
             let provider = MusicProviderContext.shared.current
             let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard provider.supports(.searchSuggestions) else { return }
+            guard suggestionsEnabled, provider.supports(.searchSuggestions) else { return }
             do {
                 try await Task.sleep(for: .milliseconds(250))
                 let items = try await SearchKeywords.load(provider: provider, keyword: keyword)
                 guard !Task.isCancelled, keyword == searchText.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
                 searchKeywords = Array(items.filter { $0 != keyword }.prefix(8))
             } catch { }
+        }
+        .sheet(isPresented: $showSongRecognition) {
+            SongRecognitionSheet { recognizedQuery in
+                searchText = recognizedQuery
+                history.record(recognizedQuery)
+                session.setQuery(recognizedQuery)
+            }
+            .environmentObject(player)
         }
     }
 
@@ -396,41 +424,74 @@ struct SearchView: View {
     }
 
     private var inlineSearchField: some View {
-        HStack(spacing: Theme.Spacing.small) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("搜索歌曲、歌手、专辑、歌单", text: $searchText)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                #if os(iOS)
-                .submitLabel(.search)
-                .textInputAutocapitalization(.never)
-                #endif
-                .autocorrectionDisabled()
-                .onSubmit { searchFocused = false }
-                .accessibilityLabel("搜索歌曲、歌手、专辑、歌单")
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
+        HStack(spacing: 10) {
+            HStack(spacing: Theme.Spacing.small) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                TextField("搜索歌曲、歌手、专辑、歌单", text: $searchText)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    #if os(iOS)
+                    .submitLabel(.search)
+                    .textInputAutocapitalization(.never)
+                    #endif
+                    .autocorrectionDisabled()
+                    .onSubmit {
+                        dismissSearchKeyboard()
+                        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !trimmed.isEmpty { history.record(trimmed) }
+                    }
+                    .accessibilityLabel("搜索歌曲、歌手、专辑、歌单")
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 44)
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("清除搜索")
                 }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("清除搜索")
+                Button {
+                    dismissSearchKeyboard()
+                    showSongRecognition = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "waveform.badge.magnifyingglass")
+                            .font(.system(size: 14, weight: .semibold))
+                        if searchText.isEmpty && !phoneLayout.isEnabled {
+                            Text("听歌识曲")
+                                .font(Theme.Typography.caption.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(Theme.accent)
+                    .padding(.horizontal, searchText.isEmpty && !phoneLayout.isEnabled ? 10 : 8)
+                    .padding(.vertical, 6)
+                    .background(Theme.accent.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("听歌识曲（麦克风、本机内录或音频/录屏文件）")
+                .accessibilityLabel("听歌识曲")
             }
+            .padding(.leading, Theme.Spacing.component)
+            .padding(.trailing, 8)
+            .frame(minHeight: 48)
+            .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+
+            #if os(iOS)
+            if searchFocused {
+                Button("取消") {
+                    dismissSearchKeyboard()
+                }
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(Theme.accent)
+                .buttonStyle(.plain)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
+            #endif
         }
-        .padding(.leading, Theme.Spacing.component)
-        .padding(.trailing, searchText.isEmpty ? 16 : 4)
-        #if os(iOS)
-        .frame(minHeight: 46)
-        .libraryGlass(in: Capsule())
-        #else
-        .frame(minHeight: 48)
-        .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
-        #endif
+        .animation(.easeOut(duration: 0.2), value: searchFocused)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("iPadSearchBar")
         .task(id: focusRequested) {
@@ -441,12 +502,19 @@ struct SearchView: View {
             guard !Task.isCancelled, focusRequested else { return }
             focusRequested = false
             #if os(macOS)
-            // On iPad, opening Explore must not raise the keyboard; the field
-            // focuses only when tapped.
             searchFocused = true
+            #else
+            if UIDevice.current.userInterfaceIdiom == .phone { searchFocused = true }
             #endif
         }
-        .onDisappear { searchFocused = false }
+        .onDisappear { dismissSearchKeyboard() }
+    }
+
+    private func dismissSearchKeyboard() {
+        searchFocused = false
+        #if os(iOS)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
     }
 
     @ViewBuilder
@@ -456,14 +524,9 @@ struct SearchView: View {
 
     private var mixedResults: some View {
         ScenePreservingScrollView {
-            #if os(iOS)
-            let stackSpacing: CGFloat = phoneLayout.isEnabled ? 18 : Theme.Spacing.section
-            #else
-            let stackSpacing: CGFloat = Theme.Spacing.section
-            #endif
-            VStack(alignment: .leading, spacing: stackSpacing) {
+            VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                 #if os(iOS)
-                AppTabRootTitleHeader(pageGapBelow: stackSpacing + 6)
+                AppTabRootTitleHeader(pageGapBelow: Theme.Spacing.section + 8)
                 if UIDevice.current.userInterfaceIdiom == .pad || phoneLayout.isEnabled {
                     inlineSearchField
                         .padding(.horizontal, phoneLayout.contentInset)
@@ -478,7 +541,10 @@ struct SearchView: View {
                         .aboveHorizontalScroller()
                 }
                 #endif
-                if MusicProviderContext.shared.current.supports(.searchSuggestions) {
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, historyEnabled, !history.entries.isEmpty {
+                    searchHistorySection
+                }
+                if suggestionsEnabled, MusicProviderContext.shared.current.supports(.searchSuggestions) {
                     keywordChips
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("searchKeywordChips")
@@ -496,18 +562,21 @@ struct SearchView: View {
                         .id(aggregating ? session.scope.title : "")
                         .contentCrossfade(on: session.scope)
                 } else {
-                    let chartProviders = mode.browsingProviders.isEmpty
-                        ? [MusicProviderContext.shared.current]
-                        : mode.browsingProviders
-                    if chartProviders.contains(where: { $0.supports(.toplists) }) {
-                        ExploreToplists(providers: chartProviders)
-                    }
+                    // 探索 has no separate 精选 page in any layout: browse here.
+                    ExploreShelves()
                 }
                 PlayerClearanceSpacer()
             }
             .appTabRootTitleLift()
             .frame(maxWidth: .infinity, alignment: .leading)
         }
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        .background(KeyboardDismissTapHost(isActive: searchFocused) {
+            searchFocused = false
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        })
+        #endif
     }
 
     /// Shared scrolling gives the row room for a finger's contact radius on
@@ -518,35 +587,14 @@ struct SearchView: View {
     private var keywordChips: some View {
         ZStack(alignment: .leading) {
             // An invisible chip sizes the row while no keywords are shown.
-            #if os(iOS)
-            Text("热搜")
-                .font(.system(size: 13, weight: .medium))
-                .padding(.horizontal, 14)
-                .frame(minWidth: 52, minHeight: 34)
-                .hidden()
-            #else
             Button("热搜") {}.buttonStyle(.bordered).hidden()
-            #endif
             ScenePreservingScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 12) {
                     ForEach(searchKeywords, id: \.self) { keyword in
-                        #if os(iOS)
-                        Button { applyKeyword(keyword) } label: {
-                            Text(keyword)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .padding(.horizontal, 14)
-                                .frame(minWidth: 52, minHeight: 34)
-                                .libraryGlass(in: Capsule())
-                        }
-                        .buttonStyle(.pressable)
-                        #else
                         Button { applyKeyword(keyword) } label: {
                             Text(keyword).frame(minWidth: 52)
                         }
                         .buttonStyle(.bordered)
-                        #endif
                     }
                 }
                 .padding(.horizontal, Theme.Layout.contentInset)
@@ -566,8 +614,74 @@ struct SearchView: View {
     /// session can otherwise keep its own text and swallow the chip tap.
     private func applyKeyword(_ keyword: String) {
         searchFocused = false
+        #if os(iOS)
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        #endif
+        history.record(keyword)
         searchText = keyword
         session.setQuery(keyword)
+    }
+
+    private var searchHistorySection: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            HStack {
+                Label("搜索历史", systemImage: "clock.arrow.circlepath")
+                    .font(Theme.Typography.secondary.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("清空") {
+                    withAnimation(AppAnimation.quick) { history.clearAll() }
+                }
+                .buttonStyle(.plain)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("clearSearchHistoryButton")
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+
+            ScenePreservingScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(history.entries) { entry in
+                        HStack(spacing: 4) {
+                            Button {
+                                applyKeyword(entry.query)
+                            } label: {
+                                Text(entry.query)
+                                    .font(Theme.Typography.secondary)
+                                    .lineLimit(1)
+                                    .padding(.leading, 12)
+                                    .padding(.vertical, 7)
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                withAnimation(AppAnimation.quick) { history.remove(entry.query) }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24, height: 28)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.trailing, 4)
+                            .accessibilityLabel("删除历史 \(entry.query)")
+                        }
+                        .background(.primary.opacity(0.06), in: Capsule())
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                history.remove(entry.query)
+                            } label: {
+                                Label("删除此记录", systemImage: "trash")
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("searchHistorySection")
     }
 
     private var scopePicker: some View {
@@ -719,9 +833,12 @@ private struct SearchResultsView: View {
     }
 
     private var failureNotice: some View {
-        let names = providers.filter(aggregate.failedProviders.contains).map(\.shortName).joined(separator: "、")
+        let failed = providers.filter(aggregate.failedProviders.contains)
+        let names = failed.map(\.shortName).joined(separator: "、")
+        let hasSpotify = failed.contains { $0.rawValue == "spotify" }
+        let hint = hasSpotify ? "（Spotify 需登录且依赖可访问海外网络）" : ""
         return HStack(spacing: Theme.Spacing.control) {
-            Text("\(names)搜索失败").foregroundStyle(.secondary)
+            Text("\(names)搜索失败\(hint)").foregroundStyle(.secondary)
             Button("重试") {
                 merged?.retryMerged()
                 Task { await model.load(tab: model.tab) }
@@ -795,7 +912,7 @@ private struct SearchResultsView: View {
             if !model.artists.isEmpty {
                 Shelf(title: "歌手", seeAll: { showAll(.artists) },
                       itemCount: model.artists.count, resetKey: model.artists.first?.id,
-                      loading: model.horizontalLoading(for: .artists), cornerRadius: SearchLayout.artistSize / 2, cardWidth: SearchLayout.artistSize) { visibleCount in
+                      loading: model.horizontalLoading(for: .artists), cornerRadius: Theme.Radius.artist, cardWidth: SearchLayout.artistSize) { visibleCount in
                     artistCards(model.artists.prefix(visibleCount))
                 }
             }
@@ -846,7 +963,7 @@ private struct SearchResultsView: View {
                 VStack(spacing: Theme.Spacing.small) {
                     CachedAsyncImage(url: artist.picUrl?.resizedImageURL(256))
                         .frame(width: SearchLayout.artistSize, height: SearchLayout.artistSize)
-                        .clipShape(Circle())
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.artist, style: .continuous))
                     Text(artist.name)
                         .font(Theme.Typography.body.weight(.medium))
                         .foregroundStyle(.primary)
@@ -897,3 +1014,102 @@ private enum SearchLayout {
     static let songRows = 5
     static let artistSize: CGFloat = 128
 }
+
+#if os(iOS)
+private struct KeyboardDismissTapHost: UIViewRepresentable {
+    let isActive: Bool
+    let onDismiss: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isActive: isActive, onDismiss: onDismiss)
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let view = HostView()
+        view.coordinator = context.coordinator
+        return view
+    }
+
+    func updateUIView(_ uiView: HostView, context: Context) {
+        context.coordinator.isActive = isActive
+        context.coordinator.onDismiss = onDismiss
+        uiView.attachIfNeeded()
+    }
+
+    final class HostView: UIView {
+        weak var coordinator: Coordinator?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachIfNeeded()
+        }
+
+        func attachIfNeeded() {
+            guard let window, let coordinator else { return }
+            coordinator.attach(to: window)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isActive: Bool
+        var onDismiss: () -> Void
+        private weak var attachedWindow: UIWindow?
+        private var recognizer: UITapGestureRecognizer?
+
+        init(isActive: Bool, onDismiss: @escaping () -> Void) {
+            self.isActive = isActive
+            self.onDismiss = onDismiss
+        }
+
+        func attach(to window: UIWindow) {
+            if attachedWindow === window, recognizer != nil { return }
+            if let old = recognizer, let oldWindow = attachedWindow {
+                oldWindow.removeGestureRecognizer(old)
+            }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            window.addGestureRecognizer(tap)
+            attachedWindow = window
+            recognizer = tap
+        }
+
+        @objc private func handleTap() {
+            guard isActive else { return }
+            onDismiss()
+        }
+
+        nonisolated func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            MainActor.assumeIsolated {
+                guard isActive else { return false }
+                var view = touch.view
+                while let current = view {
+                    if current is UITextField || current is UITextView || current is UIControl {
+                        return false
+                    }
+                    view = current.superview
+                }
+                return true
+            }
+        }
+
+        nonisolated func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+}
+#endif

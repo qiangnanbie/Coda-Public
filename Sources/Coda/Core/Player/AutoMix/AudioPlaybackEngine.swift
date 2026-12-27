@@ -25,7 +25,6 @@ final class AudioPlaybackEngine {
     var onStateChanged: (() -> Void)?
     var onSeekCompleted: (() -> Void)?
     var onEnded: (() -> Void)?
-    var onBufferingFinished: (() -> Void)?
     var onFailure: ((Error) -> Void)?
 
     // MARK: AutoMix callbacks
@@ -100,10 +99,13 @@ final class AudioPlaybackEngine {
         }
     }
 
+    func applyStudioConfiguration(_ config: StudioRenderConfiguration) {
+        controller.applyStudioConfiguration(config)
+    }
+
     func load(_ source: URL, identifier: Int? = nil,
               startAt: TimeInterval = 0, autoplay: Bool = false, bufferDuration: TimeInterval = 8,
               startTimeout: TimeInterval? = nil) async -> Bool {
-        activeDeck.cancelGaplessQueue()
         controller.cancel(wantsPlayback: false)
         stopClock()
         wantsPlayback = autoplay
@@ -118,18 +120,14 @@ final class AudioPlaybackEngine {
         if controller.hasPreparedTransition { startClock() }
     }
 
-    func pause() {
+    func pause(immediate: Bool = false) {
         wantsPlayback = false
-        controller.pauseAll()
+        controller.pauseAll(immediate: immediate)
         stopClock()
     }
 
     func setSpectrumTapEnabled(_ enabled: Bool) {
         for deck in decks { deck.setSpectrumTapEnabled(enabled) }
-    }
-
-    func applyStudioConfiguration(_ config: StudioRenderConfiguration) {
-        controller.applyStudioConfiguration(config)
     }
 
     func seek(to seconds: TimeInterval) {
@@ -151,8 +149,6 @@ final class AudioPlaybackEngine {
     var hasQueuedGapless: Bool { activeDeck.hasQueuedGapless }
 
     /// Attempts true single-engine sample-accurate gapless queueing on the active deck.
-    /// Returns false when the incoming track is remote while the active deck has an active
-    /// HTTP cache sink (to avoid mixing stream cache bytes across tracks).
     func queueGapless(_ source: PlaybackSource, identifier: Int) -> Bool {
         guard source.url.isFileURL || !activeDeck.hasActiveHTTPDataSink else { return false }
         return activeDeck.queueGapless(source.url, identifier: identifier)
@@ -185,9 +181,8 @@ final class AudioPlaybackEngine {
 
     // MARK: Wiring
 
-    /// Polls the hand-over start only while a dual-deck prepared transition is
-    /// actually waiting to begin; completely idle during normal & single-engine
-    /// gapless playback (saving 10Hz main-thread wakeups in the background).
+    /// Polls the hand-over start only while a dual-deck prepared transition is actually waiting;
+    /// completely idle during normal & single-engine gapless playback (zero 10Hz wakeups).
     private func startClock() {
         guard clockTask == nil, controller.hasPreparedTransition else { return }
         clockTask = Task { @MainActor [weak self] in
@@ -196,9 +191,7 @@ final class AudioPlaybackEngine {
                     self?.clockTask = nil
                     return
                 }
-                let intervalNs: UInt64 = self.controller.isNearPreparedStart
-                    ? 20_000_000
-                    : 100_000_000
+                let intervalNs: UInt64 = self.controller.isNearPreparedStart ? 20_000_000 : 100_000_000
                 do { try await Task.sleep(nanoseconds: intervalNs) } catch { return }
                 guard self.controller.hasPreparedTransition else {
                     self.clockTask = nil
@@ -238,10 +231,6 @@ final class AudioPlaybackEngine {
                 guard self.isActive(deck) else { return }
                 self.wantsPlayback = false
                 self.onEnded?()
-            }
-            deck.onBufferingFinished = { [weak self, weak deck] in
-                guard let self, let deck, self.isActive(deck) else { return }
-                self.onBufferingFinished?()
             }
             deck.onFailure = { [weak self, weak deck] error in
                 guard let self, let deck else { return }

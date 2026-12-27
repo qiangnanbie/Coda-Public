@@ -3,33 +3,59 @@ import SwiftUI
 /// A second-level settings page. Pushed as `Destination.settings(_:)` on every
 /// platform: the main column's stack on Mac and iPad, the sheet's own on iPhone.
 enum SettingsPage: Hashable {
-    /// Theme and device behavior on iOS; theme and desktop lyrics on Mac.
+    /// Theme, bottom bar, display & general interaction.
     case general
+    case customBackground
+    #if os(iOS)
+    case widget
+    #endif
+    /// Lyrics appearance, Folia 19-mode stage, duet layout, custom font & share card.
+    case lyricsAndStage
+    case playerActionBar
+    case mergedAndChorus
+    case listenTogether
+    case audioStudio
+    case playbackConvenience
+    case powerDiagnostics
     #if os(macOS)
     case shortcuts
     #endif
-    case audioAndCache
     case autoMix
-    case mergedRoaming
-    case playerActionBar
-    case labs
     case customSources
     case plugins
+    case pluginDetail(String)
+    case pluginIndexes
     case storage
     case sync
     case runLog
+    case featureControls
+    case featureGuide
     case about
     case licenses
 }
 
-/// The settings root: account management in place, everything else one level down.
+#if os(macOS)
+private let deviceSettingsTitle: LocalizedStringKey = "蓝牙、耳机与车载"
+#else
+private let deviceSettingsTitle: LocalizedStringKey = "蓝牙、车载与锁屏"
+#endif
+
+/// Both modes share the original account presenters and navigation stack.
 struct SettingsView: View {
+    @State private var query = ""
     @StateObject private var accountsPresentation = MusicAccountsPresentation()
-    @ObservedObject private var settings = SettingsManager.shared
-    @State private var showsStudioSheet = false
+    @StateObject private var studioPresentation = StudioSettingsPresentation()
+    @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var studio = AudioStudioManager.shared
+    @ObservedObject private var stemModels = StemModelManager.shared
+    @ObservedObject private var mergedStore = MergedCollectionStore.shared
+    @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
     #if os(iOS)
     /// Edit mode for the Form, read by the account cards.
     @State private var editMode: EditMode = .inactive
+    /// Presents the Quick Hub directly inside the Settings sheet so tapping the top-left
+    /// puzzle button works reliably on iOS 16–27 without colliding with parent sheet state (#27).
+    @State private var showQuickHubSheet = false
     #endif
 
     var body: some View {
@@ -40,57 +66,287 @@ struct SettingsView: View {
             settingsForm
                 .accessibilityIdentifier("settingsForm")
         }
-        .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
-        .sheet(isPresented: $showsStudioSheet) {
-            AudioStudioSheet(initialTab: .effects)
-                .environmentObject(PlayerService.shared)
+        .toolbar {
+            if settings.enhancedFeaturesEnabled {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarLeading) {
+                    Button {
+                        StudioQuickHubController.shared.open()
+                    } label: {
+                        Image(systemName: "puzzlepiece.extension.fill")
+                    }
+                    .accessibilityLabel("快捷插件面板")
+                    .accessibilityIdentifier("settingsQuickHubButton")
+                }
+                #else
+                ToolbarItem(placement: .navigation) {
+                    Button {
+                        StudioQuickHubController.shared.open()
+                    } label: {
+                        Label("快捷插件面板", systemImage: "puzzlepiece.extension.fill")
+                    }
+                    .help("打开快捷插件与极简交互控制面板")
+                }
+                #endif
+            }
         }
+        .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
+        .modifier(StudioSettingsPresenter(presentation: studioPresentation))
+        #if os(iOS)
+        .sheet(isPresented: $showQuickHubSheet) {
+            StudioQuickHubSheet()
+                .environmentObject(PlayerService.shared)
+                .environmentObject(settings)
+                .environmentObject(AccountStore.shared)
+        }
+        #endif
     }
 
     private var settingsForm: some View {
         SettingsPageForm {
-            MusicAccountsSection(presentation: accountsPresentation)
-
-            Section {
-                #if os(macOS)
-                SettingsPageLink(page: .general, title: "外观", systemImage: "paintbrush")
-                SettingsPageLink(page: .shortcuts, title: "快捷键", systemImage: "keyboard")
-                #else
-                SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
-                #endif
-                SettingsPageLink(page: .audioAndCache, title: "音质与缓存", systemImage: "hifispeaker") {
-                    Text(settings.usesCellularQuality ? settings.cellularPlaybackQuality.title : settings.wifiPlaybackQuality.title)
-                }
-                AutoMixSettingsLink()
-                SettingsPageLink(page: .labs, title: "实验性功能", systemImage: "flask")
-            }
-
-            Section {
-                StudioSettingsLink(showsStudioSheet: $showsStudioSheet)
-                MergedRoamingSettingsLink()
-                PlayerActionBarSettingsLink()
-            }
-
-            Section {
-                SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
-                PluginsSettingsLink()
-            }
-
-            Section {
-                SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
-                SyncSettingsLink()
-            }
-
-            Section {
-                SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
-                SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
+            if settings.enhancedFeaturesEnabled {
+                enhancedRootSections
+            } else {
+                Section { featureControlsLink }
+                vanillaRootSections
             }
         }
+        .onChange(of: settings.enhancedFeaturesEnabled) { _ in query = "" }
         #if os(iOS)
         .environment(\.editMode, $editMode)
+        .scrollDismissesKeyboard(.interactively)
         #endif
         // Leaving settings ends any reordering.
         .onDisappear { SettingsReordering.shared.target = nil }
+    }
+
+    // MARK: - Pure Vanilla Mode Root (Stock Clean Coda)
+
+    @ViewBuilder
+    private var vanillaRootSections: some View {
+        MusicAccountsSection(presentation: accountsPresentation)
+
+        Section {
+            #if os(macOS)
+            SettingsPageLink(page: .general, title: "外观与通用", systemImage: "paintbrush")
+            SettingsPageLink(page: .shortcuts, title: "快捷键", systemImage: "keyboard")
+            #else
+            SettingsPageLink(page: .general, title: "通用", systemImage: "gearshape")
+            #endif
+            AutoMixSettingsLink()
+        }
+
+        Section {
+            SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
+            PluginsSettingsLink()
+        }
+
+        Section {
+            SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive")
+            SyncSettingsLink()
+        }
+
+        Section {
+            SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
+            SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
+        }
+    }
+
+    // MARK: - Enhanced settings
+
+    private var featureControlsLink: some View {
+        SettingsPageLink(page: .featureControls, title: "功能开关", systemImage: "switch.2") {
+            FeatureControlsSummaryBadge()
+        }
+        .accessibilityIdentifier("settingsFeatureControls")
+    }
+
+    @ViewBuilder
+    private var enhancedRootSections: some View {
+        let search = SettingsSearch(query)
+        let showAccounts = search.showsAccounts
+        let showControls = search.showsControlPage
+        let groups = SettingsTopic.groups(matching: search)
+
+        Section { SettingsSearchField(placeholder: "搜索设置或开关", query: $query) }
+
+        if !search.isEmpty {
+            FeatureSwitchSections(search: search)
+        }
+
+        if showControls || showAccounts || settings.settingsAccountSectionExpanded {
+            Section {
+                if showControls { featureControlsLink }
+                if showAccounts || settings.settingsAccountSectionExpanded { accountDisclosure }
+            }
+            .labelStyle(SettingsIconStyle(Theme.accent))
+        }
+        // Don't tear down a live login or reorder session when the search changes.
+        if settings.settingsAccountSectionExpanded {
+            MusicAccountsSection(presentation: accountsPresentation)
+        }
+
+        ForEach(groups, id: \.title) { group in
+            Section {
+                ForEach(group.items, id: \.self) { item in
+                    topicRow(item)
+                }
+            } header: {
+                Text(group.title)
+            }
+            .labelStyle(SettingsIconStyle(group.tint))
+        }
+
+        if !showControls && !showAccounts && groups.isEmpty && !FeatureControl.hasMatch(search) {
+            Section { SettingsNoResults() }
+        }
+    }
+
+    private var accountDisclosure: some View {
+        Button {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) {
+                settings.settingsAccountSectionExpanded.toggle()
+            }
+        } label: {
+            HStack(spacing: 8) {
+                Label("音乐账号", systemImage: "person.2.fill")
+                Spacer(minLength: 4)
+                AccountSummary()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+                    .rotationEffect(.degrees(settings.settingsAccountSectionExpanded ? 90 : 0))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(settings.settingsAccountSectionExpanded ? "已展开" : "已收起")
+    }
+
+    @ViewBuilder
+    private func topicRow(_ item: SettingsTopic) -> some View {
+        switch item {
+        case .general:
+            #if os(macOS)
+            SettingsPageLink(page: .general, title: "外观与通用", systemImage: "paintbrush.fill") {
+                Text(settings.appearance.displayName)
+            }
+            #else
+            SettingsPageLink(page: .general, title: "通用、底栏与显示", systemImage: "paintbrush.fill") {
+                Text(settings.appearance.displayName)
+            }
+            #endif
+        case .lyrics:
+            SettingsPageLink(page: .lyricsAndStage, title: "歌词与舞台", systemImage: "quote.bubble.fill") {
+                Text(settings.foliaKineticLyricsEnabled ? "Folia" : "经典歌词")
+            }
+        case .actionBar:
+            SettingsPageLink(page: .playerActionBar, title: "播放页功能栏", systemImage: "square.grid.2x2.fill") {
+                Text("已选 \(settings.playerActionBarItems.count) 项")
+            }
+        case .customBackground:
+            SettingsPageLink(page: .customBackground, title: "自定义背景", systemImage: "photo.on.rectangle.angled") {
+                Text(CustomBackgroundStore.shared.isActive ? "已开启" : "已关闭")
+            }
+        #if os(iOS)
+        case .widget:
+            SettingsPageLink(page: .widget, title: "桌面小组件", systemImage: "square.grid.2x2.fill") {
+                Text(WidgetSyncBridge.shared.backgroundMode.title)
+            }
+        #endif
+        case .mv:
+            Toggle(isOn: $settings.mvFeatureEnabled) {
+                Label("多平台 MV", systemImage: "play.rectangle.fill")
+            }
+            .tint(Theme.accent)
+            .accessibilityHint("关闭后隐藏 MV 入口并释放播放器")
+        #if os(macOS)
+        case .shortcuts:
+            SettingsPageLink(page: .shortcuts, title: "快捷键", systemImage: "keyboard")
+        case .quickHub:
+            Button {
+                StudioQuickHubController.shared.open()
+            } label: {
+                Label("快捷插件面板", systemImage: "square.grid.3x3.fill")
+            }
+            .pageFormNavigationRow()
+        #endif
+        case .transition:
+            AutoMixSettingsLink()
+        case .studio:
+            SettingsPageLink(page: .audioStudio, title: "音效、分轨与 K 歌", systemImage: "slider.vertical.3") {
+                Text(settings.lowPowerMode ? "省电暂停" : (studio.fxEnabled ? "已开启" : (stemModels.aiStemsEnabled ? "AI 分轨就绪" : "原声")))
+            }
+        case .library:
+            SettingsPageLink(page: .mergedAndChorus, title: "本地歌单与漫游", systemImage: "music.note.list") {
+                Text(playlistAndChorusSummary)
+            }
+        case .listenTogether:
+            Button {
+                ListenTogetherService.shared.isSheetPresented = true
+            } label: {
+                HStack {
+                    Label("一起听", systemImage: "person.2.wave.2.fill")
+                    Spacer()
+                    Text(ListenTogetherService.shared.isActive ? "房间中" : "局域网/远程")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .pageFormNavigationRow()
+        case .devices:
+            SettingsPageLink(page: .playbackConvenience, title: deviceSettingsTitle, systemImage: "headphones") {
+                Text(settings.lowPowerMode ? "省电模式" : settings.bluetoothDrivingTriggerMode.shortTitle)
+            }
+        case .sources:
+            SettingsPageLink(page: .customSources, title: "自定义音源", systemImage: "waveform") {
+                if settings.preferOriginPlatformSource { Text("原平台优先") }
+            }
+        case .plugins:
+            PluginsSettingsLink()
+        case .storage:
+            SettingsPageLink(page: .storage, title: "存储空间", systemImage: "internaldrive.fill") {
+                Text("下载与缓存")
+            }
+            .accessibilityIdentifier("存储空间")
+        case .sync:
+            SyncSettingsLink()
+        case .power:
+            SettingsPageLink(page: .powerDiagnostics, title: "省电与运行模式", systemImage: "leaf.fill") {
+                Text(settings.lowPowerMode ? "轻量省电" : "增强版")
+            }
+        case .log:
+            SettingsPageLink(page: .runLog, title: "运行日志", systemImage: "list.bullet.rectangle")
+        case .guide:
+            SettingsPageLink(page: .featureGuide, title: "使用说明与功能百科", systemImage: "book.fill")
+        case .about:
+            SettingsPageLink(page: .about, title: "关于", systemImage: "info.circle")
+        }
+    }
+
+    private var playlistAndChorusSummary: String {
+        if settings.chorusPreviewModeEnabled {
+            return "高潮连播 \(settings.chorusPreviewDurationSeconds)s"
+        }
+        if settings.localPlaylistsEnabled, !localPlaylists.playlists.isEmpty {
+            return "本地 \(localPlaylists.playlists.count) 个"
+        }
+        if settings.mergedCollectionEnabled && !mergedStore.tracks.isEmpty {
+            return "融合 \(mergedStore.tracks.count) 首"
+        }
+        return ""
+    }
+}
+
+private struct AccountSummary: View {
+    @ObservedObject private var accounts = MusicAccountManager.shared
+    @ObservedObject private var aggregate = AggregateMode.shared
+
+    var body: some View {
+        Text("\(accounts.accounts.count) 个账号 · \(aggregate.browsingProviders.count) 个平台")
+            .font(Theme.Typography.caption)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.trailing)
     }
 }
 
@@ -101,19 +357,30 @@ struct SettingsPageView: View {
     var body: some View {
         switch page {
         case .general: GeneralSettingsPage()
+        case .customBackground: CustomBackgroundSettingsPage()
+        #if os(iOS)
+        case .widget: WidgetSettingsPage()
+        #endif
+        case .lyricsAndStage: LyricsAndStageSettingsPage()
+        case .playerActionBar: PlayerActionBarSettingsPage()
+        case .mergedAndChorus: MergedCollectionAndChorusSettingsPage()
+        case .listenTogether: ListenTogetherSheet()
+        case .audioStudio: AudioStudioSettingsPage()
+        case .playbackConvenience: PlaybackConvenienceSettingsPage()
+        case .powerDiagnostics: PowerDiagnosticsSettingsPage()
         #if os(macOS)
         case .shortcuts: ShortcutSettingsView()
         #endif
-        case .audioAndCache: AudioAndCacheSettingsPage()
         case .autoMix: AutoMixSettingsPage()
-        case .mergedRoaming: MergedRoamingSettingsPage()
-        case .playerActionBar: PlayerActionBarSettingsPage()
-        case .labs: LabsSettingsPage()
         case .customSources: CustomSourcesSettingsPage()
         case .plugins: PluginsView()
+        case .pluginDetail(let id): PluginDetailView(pluginID: id, flow: PluginInstallFlow.shared)
+        case .pluginIndexes: PluginIndexesView(flow: PluginInstallFlow.shared)
         case .storage: StorageSettingsPage()
         case .sync: SyncSettingsPage()
         case .runLog: RunLogView()
+        case .featureControls: FeatureControlsPage()
+        case .featureGuide: FeatureGuidePage()
         case .about: AboutSettingsPage()
         case .licenses: OpenSourceLicensesView()
         }
@@ -128,16 +395,34 @@ struct SettingsPageLink<Status: View>: View {
     let title: LocalizedStringKey
     let systemImage: String
     @ViewBuilder var status: Status
+    #if os(macOS)
+    @Environment(\.openDestination) private var openDestination
+    #endif
 
     var body: some View {
+        #if os(macOS)
+        Button {
+            openDestination(.settings(page))
+        } label: {
+            HStack {
+                Label(title, systemImage: systemImage)
+                Spacer()
+                status.font(Theme.Typography.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
+            }
+        }
+        .pageFormNavigationRow()
+        #else
         NavigationLink(value: Destination.settings(page)) {
             HStack {
                 Label(title, systemImage: systemImage)
                 Spacer()
-                status.foregroundStyle(.secondary)
+                status.font(Theme.Typography.caption).foregroundStyle(.secondary)
+                    .multilineTextAlignment(.trailing)
             }
         }
         .pageFormNavigationRow()
+        #endif
     }
 }
 
@@ -151,58 +436,19 @@ private struct AutoMixSettingsLink: View {
     @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        SettingsPageLink(page: .autoMix, title: "歌曲过渡", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
-            Text(settings.automixEnabled ? "AutoMix" : "已关闭")
-        }
-    }
-}
-
-private struct StudioSettingsLink: View {
-    @Binding var showsStudioSheet: Bool
-
-    var body: some View {
-        Button {
-            showsStudioSheet = true
-        } label: {
-            HStack {
-                Label("音效均衡器与专业调节", systemImage: "slider.horizontal.3")
-                Spacer()
+        SettingsPageLink(
+            page: .autoMix,
+            title: settings.enhancedFeaturesEnabled ? "歌曲过渡" : "AutoMix",
+            systemImage: "point.topleft.down.to.point.bottomright.curvepath"
+        ) {
+            if settings.gaplessPlaybackEnabled {
+                Text("无间隙")
+            } else if settings.automixEnabled {
+                Text("AutoMix")
+            } else {
+                Text("已关闭")
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .pageFormNavigationRow()
-    }
-}
-
-private struct PlayerActionBarSettingsLink: View {
-    @EnvironmentObject private var settings: SettingsManager
-
-    var body: some View {
-        SettingsPageLink(page: .playerActionBar, title: "播放页功能栏自定义", systemImage: "square.grid.2x2") {
-            Text("已选 \(settings.playerActionBarItems.count) 项")
-        }
-    }
-}
-
-private struct MergedRoamingSettingsLink: View {
-    @ObservedObject private var settings = SettingsManager.shared
-    @ObservedObject private var store = MergedCollectionStore.shared
-    @ObservedObject private var roaming = AggregateRoamingService.shared
-
-    var body: some View {
-        SettingsPageLink(page: .mergedRoaming, title: "融合与聚合漫游", systemImage: "music.note.list") {
-            Text(summary)
-        }
-    }
-
-    private var summary: String {
-        if store.isSyncing { return "正在同步…" }
-        if settings.mergedCollectionEnabled && !store.tracks.isEmpty {
-            return "融合 \(store.tracks.count) 首"
-        }
-        if roaming.isActiveSession { return "漫游中" }
-        return "已配置"
     }
 }
 
@@ -212,7 +458,7 @@ private struct SyncSettingsLink: View {
     @ObservedObject private var plugins = PluginManager.shared
 
     var body: some View {
-        SettingsPageLink(page: .sync, title: "iCloud 同步", systemImage: "icloud") {
+        SettingsPageLink(page: .sync, title: "本地同步", systemImage: "externaldrive.badge.timemachine") {
             if sync.errorMessage != nil || (sync.connected && !plugins.pluginsAwaitingApproval.isEmpty) {
                 Image(systemName: "exclamationmark.circle.fill")
                     .foregroundStyle(.orange)
@@ -226,7 +472,7 @@ private struct SyncSettingsLink: View {
 // MARK: - Pages
 
 /// The grouped form shared by the settings root and its pages.
-private struct SettingsPageForm<Content: View>: View {
+struct SettingsPageForm<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -253,7 +499,7 @@ struct SettingsPageHeader: View {
     }
 }
 
-private extension View {
+extension View {
     func settingsPageTitle(_ title: LocalizedStringKey) -> some View {
         navigationTitle(title)
             #if os(iOS)
@@ -262,56 +508,323 @@ private extension View {
     }
 }
 
+private func settingsToggleRow(
+    _ title: LocalizedStringKey,
+    detail: LocalizedStringKey,
+    isOn: Binding<Bool>
+) -> some View {
+    Toggle(isOn: isOn) {
+        VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
+            Text(title)
+            Text(detail)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+    .tint(Theme.accent)
+    .accessibilityLabel(title)
+    .accessibilityHint(detail)
+}
+
+#if os(iOS)
+private enum AutoPlayModeOption: Int, CaseIterable, Identifiable {
+    case off = 0
+    case firstLaunch = 1
+    case everyOpen = 2
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .firstLaunch: return "首次进入自动播放"
+        case .everyOpen: return "每次打开自动播放"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .off: return "打开应用后等待手动播放。"
+        case .firstLaunch: return "仅杀掉重开那一次自动继续播放，切后台回来不触发。"
+        case .everyOpen: return "杀掉重开或从后台回到前台时都会自动继续播放（通话或麦克风占用时跳过）。"
+        }
+    }
+}
+
+private struct AutoPlayModePickerRow: View {
+    @ObservedObject var settings: SettingsManager
+    @AppStorage(HostFeature.resumeOnReturn.key) private var resumeOnReturn = false
+
+    private var selection: Binding<AutoPlayModeOption> {
+        Binding {
+            if !settings.autoPlayOnLaunchEnabled { return .off }
+            return resumeOnReturn ? .everyOpen : .firstLaunch
+        } set: { mode in
+            switch mode {
+            case .off:
+                settings.autoPlayOnLaunchEnabled = false
+                resumeOnReturn = false
+            case .firstLaunch:
+                settings.autoPlayOnLaunchEnabled = true
+                resumeOnReturn = false
+            case .everyOpen:
+                settings.autoPlayOnLaunchEnabled = true
+                resumeOnReturn = true
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("自动播放", selection: selection) {
+                ForEach(AutoPlayModeOption.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            Text(selection.wrappedValue.summary)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+#endif
+
 private struct GeneralSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
-        #if os(macOS)
         SettingsPageForm {
-            Section("外观") {
-                themePicker
-            }
-            Section {
+            Section("外观主题") {
+                Picker("主题", selection: $settings.appearance) {
+                    ForEach(AppAppearance.allCases) { appearance in
+                        Text(appearance.displayName).tag(appearance)
+                    }
+                }
+                #if os(macOS)
                 Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
                 if settings.showDesktopLyrics {
                     Toggle("桌面歌词水平居中", isOn: $settings.desktopLyricsCentered)
-                    Toggle("锁定桌面歌词", isOn: $settings.desktopLyricsLocked)
                 }
-                Toggle("专属精选推荐小方块模式", isOn: $settings.compactFeaturedCards)
-                if !settings.featuredCardOrder.isEmpty {
-                    Button("恢复专属精选推荐默认排序") {
-                        settings.resetFeaturedCardOrder()
-                        ToastCenter.shared.show("已恢复专属精选推荐默认排序")
-                    }
-                }
-            } footer: {
-                Text("在屏幕上悬浮显示当前歌词，可拖动调整位置；锁定后鼠标将直接穿透，可在菜单栏、播放栏右键或此处解锁")
+                #endif
             }
-        }
-        .settingsPageTitle("外观")
-        #else
-        SettingsPageForm {
-            Section { themePicker }
-            Section {
-                toggle("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
-                toggle("锁屏歌词", detail: "在锁屏、控制中心与车载歌名位置实时显示当前歌词", isOn: $settings.showLockScreenLyrics)
-                toggle("锁屏全屏封面（Heartbeat 同款 · 3:4 人脸构图）", detail: "iOS 26+ 锁屏界面铺满全屏专辑封面；自动按 3:4 人脸/主体智能构图生成高清全屏锁屏封面并预热下一首", isOn: $settings.lockScreenFullScreenArtworkEnabled)
-                if settings.lockScreenFullScreenArtworkEnabled {
-                    toggle("Vision 人脸/主体智能构图", detail: "自动识别专辑封面中的人物面部或视觉主体，避免锁屏竖版裁剪切到人脸", isOn: $settings.lockScreenFaceFramingEnabled)
+
+            if settings.enhancedFeaturesEnabled {
+                Section("启动与续播") {
+                    #if os(iOS)
+                    AutoPlayModePickerRow(settings: settings)
+                    #else
+                    settingsToggleRow(
+                        "打开应用自动继续播放",
+                        detail: "从上次听到的位置继续。通话或使用麦克风时暂停。",
+                        isOn: $settings.autoPlayOnLaunchEnabled
+                    )
+                    #endif
                 }
-                toggle("允许与其他应用智能切换播放", detail: "兼容锁屏与灵动岛；发微信/QQ 语音时绝不抢占麦克风，发完语音自动无缝恢复音乐", isOn: $settings.mixWithOtherApps)
-                toggle("专属精选推荐小方块模式", detail: "将首页专属精选推荐卡片改为紧凑小方块横向滑动展示，支持长按拖动排序", isOn: $settings.compactFeaturedCards)
-                if !settings.featuredCardOrder.isEmpty {
-                    Button("恢复专属精选推荐默认排序") {
-                        settings.resetFeaturedCardOrder()
-                        ToastCenter.shared.show("已恢复专属精选推荐默认排序")
-                    }
-                }
+            }
+
+            if settings.enhancedFeaturesEnabled {
+                #if os(iOS)
                 if UIDevice.current.userInterfaceIdiom == .phone {
-                    toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
+                    Section {
+                        Picker("底部导航栏样式", selection: $settings.iosBottomBarStyle) {
+                            ForEach(IOSBottomBarStyle.allCases) { style in
+                                Text(style.title).tag(style)
+                            }
+                        }
+                        Text(settings.iosBottomBarStyle.summary)
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+
+                        if settings.iosBottomBarStyle == .appleMusicCollapsible || settings.iosBottomBarStyle == .safariCompact {
+                            settingsToggleRow(
+                                "底栏随页面滚动自动收缩",
+                                detail: settings.iosBottomBarStyle == .safariCompact
+                                    ? "下滑时胶囊收窄贴底，上滑或轻点可展开。"
+                                    : "下滑时底栏收成一行，上滑或轻点可展开。",
+                                isOn: $settings.safariBarScrollCollapseEnabled
+                            )
+                            if settings.iosBottomBarStyle == .appleMusicCollapsible {
+                                if #available(iOS 26.0, *) {
+                                    settingsToggleRow(
+                                        "收缩时保持对称三段式（左/中/右）",
+                                        detail: "播放条居中，两侧保留主按钮和音乐库。关闭后使用系统两段式布局。",
+                                        isOn: $settings.appleMusicBarSymmetricCollapse
+                                    )
+                                }
+                                let usesCustomCollapsible: Bool = {
+                                    if #available(iOS 26.0, *) {
+                                        return settings.appleMusicBarSymmetricCollapse
+                                    }
+                                    return true
+                                }()
+                                if usesCustomCollapsible {
+                                    settingsToggleRow(
+                                        "底栏显示独立「搜索」标签",
+                                        detail: "关闭时底栏只显示「推荐」和「探索」。",
+                                        isOn: $settings.appleMusicBarShowSearchTab
+                                    )
+                                }
+                            }
+                        }
+
+                        settingsToggleRow(
+                            "底栏播控实时显示同步歌词",
+                            detail: "在迷你播放条中显示当前这一句歌词。",
+                            isOn: $settings.appleMusicBarLiveLyricsEnabled
+                        )
+                    } header: {
+                        Text("底部栏与手势")
+                    } footer: {
+                        Text("任意界面双指长按，或点设置页左上角图标，可随时打开快捷插件面板。")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                #endif
+
+                Section("首页与音乐库") {
+                    settingsToggleRow(
+                        "隐藏首页推荐歌单与电台",
+                        detail: "保留歌曲推荐和专属卡片。",
+                        isOn: $settings.hideHomePlaylistsAndRadios
+                    )
+                    settingsToggleRow(
+                        "音乐库显示「最近播放」歌单/专辑栏",
+                        detail: "在歌单上方显示最近听过的歌单和专辑。",
+                        isOn: $settings.showRecentCollectionsSection
+                    )
+                    settingsToggleRow(
+                        "专属精选推荐小方块模式",
+                        detail: "用小方块排列推荐卡片，长按仍可调整顺序。",
+                        isOn: $settings.compactFeaturedCards
+                    )
+                    if !settings.featuredCardOrder.isEmpty {
+                        Button("恢复专属精选推荐默认排序") {
+                            settings.resetFeaturedCardOrder()
+                            ToastCenter.shared.show("已恢复专属精选推荐默认排序")
+                        }
+                    }
+                }
+
+                Section("歌名与列表") {
+                    settingsToggleRow(
+                        "长歌名与歌手平滑跑马灯",
+                        detail: "播放页和底栏会滚动显示过长的文字。长按歌名可复制。",
+                        isOn: $settings.titleMarqueeEnabled
+                    )
+                    #if os(iOS)
+                    settingsToggleRow(
+                        "歌词页点小封面切回大封面",
+                        detail: "轻点左上角的小封面返回，点大封面仍可查看专辑。",
+                        isOn: $settings.lyricsTapMiniCoverReturnsToCover
+                    )
+                    settingsToggleRow(
+                        "iPhone 歌单列表精简副标题",
+                        detail: "竖屏窄屏时只显示歌手，关闭后同时显示专辑。",
+                        isOn: $settings.compactIPhoneTrackSubtitle
+                    )
+                    #endif
+                }
+
+                Section("喜欢与收藏") {
+                    settingsToggleRow(
+                        "点喜欢默认收藏到歌曲所属平台",
+                        detail: "未登录时改用其他已登录平台。长按红心可选歌单。",
+                        isOn: $settings.directLikeToTrackPlatform
+                    )
+                    settingsToggleRow(
+                        "点喜欢同步收藏到所有已登录平台",
+                        detail: "点红心后，也会尝试在其他已登录平台收藏这首歌。",
+                        isOn: $settings.syncLikeToAllSignedInPlatforms
+                    )
+                }
+
+                Section("封面与进度条") {
+                    #if os(iOS)
+                    Picker("切歌封面过渡", selection: $settings.coverTransitionStyle) {
+                        ForEach(CoverTransitionStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
+                    if settings.coverTransitionStyle == .ripple {
+                        Text("切歌时，新封面随水波纹展开。省电模式下跳过动画。")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    } else if settings.coverTransitionStyle == .ripple2 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("波纹强度：\(Int(settings.ripple2Strength))")
+                                .font(Theme.Typography.caption)
+                            Slider(value: $settings.ripple2Strength, in: 5...60, step: 1)
+                            Text("波纹密度：\(Int(settings.ripple2Density))")
+                                .font(Theme.Typography.caption)
+                            Slider(value: $settings.ripple2Density, in: 5...45, step: 1)
+                            Text("扩散时长：\(String(format: "%.1fs", settings.ripple2Duration))")
+                                .font(Theme.Typography.caption)
+                            Slider(value: $settings.ripple2Duration, in: 0.6...4.0, step: 0.1)
+                            Text("边缘柔化：\(Int(settings.ripple2Softness))")
+                                .font(Theme.Typography.caption)
+                            Slider(value: $settings.ripple2Softness, in: 20...240, step: 5)
+                            Button("恢复水波纹默认参数") {
+                                settings.ripple2Strength = 25
+                                settings.ripple2Density = 20
+                                settings.ripple2Duration = 2.0
+                                settings.ripple2Softness = 100
+                            }
+                            .font(Theme.Typography.caption)
+                        }
+                    }
+                    settingsToggleRow(
+                        "锁屏全屏封面",
+                        detail: "iOS 26 及以上可全屏显示封面，并提前准备下一首的封面。",
+                        isOn: $settings.lockScreenFullScreenArtworkEnabled
+                    )
+                    if settings.lockScreenFullScreenArtworkEnabled {
+                        settingsToggleRow(
+                            "Vision 人脸/主体智能构图",
+                            detail: "裁成竖版时优先保留人脸和主体。",
+                            isOn: $settings.lockScreenFaceFramingEnabled
+                        )
+                    }
+                    #endif
+                    Picker("高潮区间进度条样式", selection: $settings.chorusHighlightStyle) {
+                        ForEach(ChorusHighlightStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
+                    }
                 }
             }
+
+            #if os(iOS)
             Section {
+                if settings.enhancedFeaturesEnabled {
+                    settingsToggleRow(
+                        "锁定歌词页底部播控栏（上滑不隐藏）",
+                        detail: "滚动歌词或停止操作时，进度条和播放按钮仍然可见。",
+                        isOn: $settings.lockPortraitLyricsControls
+                    )
+                    if !settings.lockPortraitLyricsControls {
+                        Picker("歌词播放页自动全屏时间", selection: $settings.lyricsAutoFullscreenSeconds) {
+                            ForEach(SettingsManager.lyricsAutoFullscreenOptions, id: \.self) { sec in
+                                Text(SettingsManager.lyricsAutoFullscreenLabel(sec)).tag(sec)
+                            }
+                        }
+                    }
+                }
+                settingsToggleRow(
+                    "新版播放模式与快捷歌单按钮",
+                    detail: "开启：左快捷切歌单、右 5 态统一播放模式（纯图标点按直切，长按弹菜单）。关闭：恢复经典「随机 / 循环」双按钮。",
+                    isOn: $settings.unifiedPlaybackControlsEnabled
+                )
+                settingsToggleRow(
+                    "锁屏额外底部实时活动卡片",
+                    detail: "默认关闭，保持灵动岛为系统默认（封面 + 声波）且不在锁屏出现底部黑条。播放模式切换已直接接入上方原生透明播控栏。",
+                    isOn: $settings.lockScreenLiveActivityControlsEnabled
+                )
+                settingsToggleRow("播放页常亮", detail: "停留在播放页时屏幕不会自动锁定", isOn: $settings.keepNowPlayingAwake)
+                settingsToggleRow("允许与其他应用智能切换播放", detail: "录制语音时让出麦克风，结束后恢复音乐。", isOn: $settings.mixWithOtherApps)
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    settingsToggleRow("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可快速切到横屏封面流", isOn: $settings.shakeToRotate)
+                }
                 let diagnostics = SiriCapabilityDiagnostics.shared
                 HStack {
                     Text("控制中心媒体建议")
@@ -324,142 +837,244 @@ private struct GeneralSettingsPage: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+            } header: {
+                Text("播放页与设备行为")
             } footer: {
+                if settings.enhancedFeaturesEnabled {
+                    Text("可在系统「快捷指令」中设置 Siri 口令，控制播放、切歌或打开指定歌单。")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Text(SiriCapabilityDiagnostics.shared.detailMessage)
-            }
-        }
-        .settingsPageTitle("通用")
-        #endif
-    }
-
-    private var themePicker: some View {
-        Picker("主题", selection: $settings.appearance) {
-            ForEach(AppAppearance.allCases) { appearance in
-                Text(appearance.displayName).tag(appearance)
-            }
-        }
-    }
-
-    #if os(iOS)
-    private func toggle(_ title: LocalizedStringKey, detail: LocalizedStringKey, isOn: Binding<Bool>) -> some View {
-        Toggle(isOn: isOn) {
-            VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
-                Text(title)
-                Text(detail)
                     .font(Theme.Typography.caption)
                     .foregroundStyle(.secondary)
             }
+            #endif
+
+            Section {
+                settingsToggleRow(
+                    "动态封面（Apple Music 多区匹配）",
+                    detail: "在播放页和支持的锁屏上循环播放 Apple Music 动态封面。省电时暂停。",
+                    isOn: $settings.motionCoverEnabled
+                )
+                if settings.enhancedFeaturesEnabled && settings.motionCoverEnabled {
+                    settingsToggleRow(
+                        "无官方视频时轻呼吸动效兜底",
+                        detail: "没有官方动态封面时，让静态封面缓慢缩放。",
+                        isOn: $settings.motionCoverFallbackBreathingEnabled
+                    )
+                    #if os(iOS)
+                    settingsToggleRow(
+                        "专辑与歌手详情页动态头图",
+                        detail: "头图离开屏幕或进入播放页时自动暂停。",
+                        isOn: $settings.detailMotionCoversEnabled
+                    )
+                    #endif
+                }
+            } header: {
+                Text("动态封面")
+            }
+
+            if settings.enhancedFeaturesEnabled {
+                Section {
+                    settingsToggleRow(
+                        "多平台原生 MV 播放引擎",
+                        detail: "在播放页显示 MV 入口。播放视频更耗电，关闭后释放播放器。",
+                        isOn: $settings.mvFeatureEnabled
+                    )
+                    if settings.mvFeatureEnabled {
+                        Picker("点按「MV」默认方式", selection: $settings.mvPresentationStyle) {
+                            ForEach(MVPresentationStyle.allCases) { style in
+                                Text(style.displayName).tag(style)
+                            }
+                        }
+                        settingsToggleRow(
+                            "MV 实时同步进度条与歌词",
+                            detail: "拖动进度条、跳到高潮或暂停时，MV 会跟着调整。",
+                            isOn: $settings.mvSyncWithLyricsAndProgress
+                        )
+                        settingsToggleRow(
+                            "切歌时自动跟随播放下一首 MV",
+                            detail: "关闭后，切歌时退出 MV 并释放视频内存。",
+                            isOn: $settings.mvAutoFollowNextTrack
+                        )
+                        Picker("MV 声音来源", selection: $settings.mvAudioSourceMode) {
+                            ForEach(MVAudioSourceMode.allCases) { mode in
+                                Text(mode.displayName).tag(mode)
+                            }
+                        }
+                        Picker("MV 默认清晰度", selection: $settings.mvPreferredQuality) {
+                            ForEach(MVPreferredQuality.allCases) { q in
+                                Text(q.displayName).tag(q)
+                            }
+                        }
+                        settingsToggleRow(
+                            "将 MV 自动作为播放页动态背景",
+                            detail: "竖屏下用 MV 做背景。嵌入播放、开启省电、切到后台或使用 Folia 时暂停。",
+                            isOn: $settings.mvAsDynamicBackgroundEnabled
+                        )
+                        SettingsPageLink(
+                            page: .playerActionBar,
+                            title: "自定义播放页底栏「MV」按钮位置",
+                            systemImage: "slider.horizontal.below.rectangle"
+                        ) {
+                            Text(settings.playerActionBarItems.contains(.mv) ? "已加入底栏" : "未显示")
+                        }
+                    }
+                } header: {
+                    Text("MV 视频与动态背景")
+                } footer: {
+                    Text("长按底栏「MV」可切换背景或原声音轨。横屏或在 Mac 上还可选「嵌入播放页」。")
+                }
+            }
         }
-        .accessibilityLabel(title)
-        .accessibilityHint(detail)
+        #if os(macOS)
+        .settingsPageTitle("外观与通用")
+        #else
+        .settingsPageTitle(settings.enhancedFeaturesEnabled ? "通用、底栏与显示" : "通用")
+        #endif
     }
-    #endif
 }
 
-private struct AudioAndCacheSettingsPage: View {
-    @ObservedObject private var settings = SettingsManager.shared
+/// Dedicated page for Lyrics Styling, Duet Alignment, Folia 19-Mode Stage, Custom Font & Share Cards.
+private struct LyricsAndStageSettingsPage: View {
+    @EnvironmentObject private var settings: SettingsManager
 
     var body: some View {
         SettingsPageForm {
-            SettingsPageHeader("音质与缓存")
-
-            PlaybackSourceModeSection()
-
-            Section {
-                #if os(macOS)
-                Picker("默认播放音质", selection: $settings.wifiPlaybackQuality) {
-                    ForEach(PlaybackQualityLevel.allCases) { level in
-                        Text(level.title).tag(level)
-                    }
-                }
-                #else
-                Picker("Wi-Fi 播放音质", selection: $settings.wifiPlaybackQuality) {
-                    ForEach(PlaybackQualityLevel.allCases) { level in
-                        Text(level.title).tag(level)
-                    }
-                }
-                Picker("移动网络播放音质", selection: $settings.cellularPlaybackQuality) {
-                    ForEach(PlaybackQualityLevel.allCases) { level in
-                        Text(level.title).tag(level)
-                    }
-                }
-                #endif
-                Toggle(isOn: $settings.preferSpatialAudio) {
-                    Label("优先全景声", systemImage: "headphones")
-                }
-                .accessibilityIdentifier("preferSpatialAudio")
-            } header: {
-                Text("播放音质")
-            } footer: {
-                #if os(macOS)
-                Text("音源达不到期望音质时，自动选用可播放的最高音质。")
-                #else
-                Text("按当前网络环境自动选择期望音质；音源达不到期望音质时，自动选用可播放的最高音质。")
-                #endif
+            Section("歌词排版与同步效果") {
+                settingsToggleRow(
+                    "对唱 / 副歌自动右对齐（Apple Music 风格）",
+                    detail: "解析到男女对唱或多声部标注时，自动将第二演唱者歌词靠右排列，层次更分明",
+                    isOn: $settings.duetLyricsRightAligned
+                )
+                Toggle("默认显示歌词翻译", isOn: $settings.showLyricsTranslation)
+                    .tint(Theme.accent)
             }
 
             Section {
-                #if os(macOS)
-                Picker("默认预缓存", selection: $settings.wifiPrefetchCount) {
-                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
-                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
+                settingsToggleRow(
+                    "开启 Folia 舞台",
+                    detail: "内置 19 套舞台和 6 套背景。关闭后释放图形资源。",
+                    isOn: $settings.foliaKineticLyricsEnabled
+                )
+                if settings.foliaKineticLyricsEnabled {
+                    Picker("默认动态歌词舞台", selection: $settings.foliaStageModeRaw) {
+                        ForEach(FoliaStageMode.allCases) { mode in
+                            Text("\(mode.badgeNumber) · \(mode.displayName)").tag(mode.rawValue)
+                        }
+                    }
+                    Picker("默认舞台背景", selection: $settings.foliaBackgroundModeRaw) {
+                        ForEach(FoliaBackgroundMode.allCases) { bg in
+                            Text(bg.displayName).tag(bg.rawValue)
+                        }
+                    }
+                    Picker("全屏沉浸自动隐藏", selection: $settings.foliaImmersiveAutoHideSeconds) {
+                        ForEach(SettingsManager.foliaImmersiveAutoHideOptions, id: \.self) { sec in
+                            Text(sec == 15 ? "\(sec) 秒（默认）" : "\(sec) 秒").tag(sec)
+                        }
                     }
                 }
-                .disabled(!settings.enableAudioCache)
-                #else
-                Picker("Wi-Fi 预缓存", selection: $settings.wifiPrefetchCount) {
-                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
-                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
-                    }
-                }
-                .disabled(!settings.enableAudioCache)
-                Picker("移动网络预缓存", selection: $settings.cellularPrefetchCount) {
-                    ForEach(SettingsManager.prefetchCountChoices, id: \.self) { count in
-                        Text(count == 0 ? "关闭" : "\(count) 首").tag(count)
-                    }
-                }
-                .disabled(!settings.enableAudioCache)
-                #endif
             } header: {
-                Text("自动预缓存")
-            } footer: {
-                #if os(macOS)
-                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存时不触发。")
-                #else
-                Text("播放时按队列顺序提前缓存接下来的歌曲；关闭音频缓存或低电量模式下不触发。")
-                #endif
+                Text("Folia 沉浸式动态歌词舞台")
+            }
+
+            LyricFontSettings()
+
+            Section("歌词分享卡片（长按歌词生成）") {
+                TextField("自定义署名（默认 南离，留空则隐藏）", text: $settings.lyricShareCustomSignature)
+                LabeledContent("作者固定标识") {
+                    Text(AppAboutInfo.fixedGitHubWatermark)
+                        .font(.callout.weight(.semibold).monospaced())
+                        .foregroundStyle(.secondary)
+                }
             }
         }
-        .navigationTitle("音质与缓存")
+        .settingsPageTitle("歌词与舞台")
     }
 }
 
 private struct AutoMixSettingsPage: View {
+    @EnvironmentObject private var settings: SettingsManager
+
     var body: some View {
         SettingsPageForm { AutoMixSettingsSection() }
-            .settingsPageTitle("歌曲过渡")
+            .settingsPageTitle(settings.enhancedFeaturesEnabled ? "歌曲过渡" : "AutoMix")
     }
 }
 
-private struct MergedRoamingSettingsPage: View {
+private struct MergedCollectionAndChorusSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
     @EnvironmentObject private var player: PlayerService
+    @ObservedObject private var localAudio = LocalAudioLibraryStore.shared
+    @ObservedObject private var localPlaylists = LocalPlaylistStore.shared
     @ObservedObject private var roaming = AggregateRoamingService.shared
+    @State private var showLocalAudioManager = false
+    @State private var showLocalManager = false
     @State private var showRoamingConfig = false
 
     var body: some View {
         SettingsPageForm {
             Section {
-                Toggle(isOn: $settings.aggregateRoamingEnabled) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("启用跨平台聚合漫游电台")
-                        Text("把已启用平台的私人 FM、日推与猜你喜欢自动去重混合，在首页一键开启跨平台无限随机漫游")
-                            .font(Theme.Typography.caption)
-                            .foregroundStyle(.secondary)
+                settingsToggleRow(
+                    "显示本地音乐（扫描本机音频文件）",
+                    detail: "读取本机音乐、内嵌封面和同名 .lrc 歌词。关闭后隐藏本地入口。",
+                    isOn: $settings.localAudioLibraryEnabled
+                )
+                if settings.localAudioLibraryEnabled {
+                    Button {
+                        showLocalAudioManager = true
+                    } label: {
+                        HStack {
+                            Label("管理本地音乐与扫描目录", systemImage: "music.note.house.fill")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(localAudio.items.count) 首")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
                 }
-                .tint(Theme.accent)
 
+                settingsToggleRow(
+                    "显示离线自建云端歌单（可选）",
+                    detail: "无需平台账号，可把在线和已下载的歌曲放到同一张歌单。",
+                    isOn: $settings.localPlaylistsEnabled
+                )
+                if settings.localPlaylistsEnabled {
+                    Button {
+                        showLocalManager = true
+                    } label: {
+                        HStack {
+                            Label("管理离线自建歌单", systemImage: "folder.badge.plus")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            Text("\(localPlaylists.playlists.count) 个")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                Text("本地音乐与本地歌单")
+            }
+
+            Section {
+                settingsToggleRow(
+                    "启用跨平台聚合漫游电台",
+                    detail: "合并已启用平台的私人 FM、日推和猜你喜欢，去重后随机播放。",
+                    isOn: $settings.aggregateRoamingEnabled
+                )
                 if settings.aggregateRoamingEnabled {
                     Button {
                         showRoamingConfig = true
@@ -484,17 +1099,60 @@ private struct MergedRoamingSettingsPage: View {
                 Text("跨平台聚合漫游")
             }
 
-            MergedCollectionSettingsSections()
+            MergedCollectionSettingsSections(includeChorusSection: true)
+        }
+        .sheet(isPresented: $showLocalAudioManager) {
+            LocalAudioLibraryManagerSheet().environmentObject(player)
+        }
+        .sheet(isPresented: $showLocalManager) {
+            LocalPlaylistsManagerSheet().environmentObject(player)
         }
         .sheet(isPresented: $showRoamingConfig) {
             AggregateRoamingConfigSheet().environmentObject(player)
         }
-        .settingsPageTitle("融合与聚合漫游")
+        .settingsPageTitle("本地歌单与漫游")
+    }
+}
+
+private struct AudioStudioSettingsPage: View {
+    @StateObject private var presentation = StudioSettingsPresentation()
+
+    var body: some View {
+        SettingsPageForm {
+            AudioStudioSettingsSection(presentation: presentation)
+        }
+        .modifier(StudioSettingsPresenter(presentation: presentation))
+        .settingsPageTitle("音效、分轨与 K 歌")
+    }
+}
+
+private struct PlaybackConvenienceSettingsPage: View {
+    @StateObject private var presentation = StudioSettingsPresentation()
+
+    var body: some View {
+        SettingsPageForm {
+            PlaybackConvenienceSettingsSection(presentation: presentation)
+        }
+        .modifier(StudioSettingsPresenter(presentation: presentation))
+        .settingsPageTitle(deviceSettingsTitle)
+    }
+}
+
+private struct PowerDiagnosticsSettingsPage: View {
+    @StateObject private var presentation = StudioSettingsPresentation()
+
+    var body: some View {
+        SettingsPageForm {
+            PerformancePowerSettingsSection(presentation: presentation)
+        }
+        .modifier(StudioSettingsPresenter(presentation: presentation))
+        .settingsPageTitle("省电与运行模式")
     }
 }
 
 private struct CustomSourcesSettingsPage: View {
-    @ObservedObject private var settings = SettingsManager.shared
+    @EnvironmentObject private var settings: SettingsManager
+    @ObservedObject private var trackSourcePrefs = TrackSourcePreferenceStore.shared
     @StateObject private var presentation = CustomSourcesPresentation()
     @StateObject private var fileImporter = FilePicker()
 
@@ -502,18 +1160,27 @@ private struct CustomSourcesSettingsPage: View {
         // Alerts hang off the container, not the Form, so they survive List updates.
         VStack(spacing: 0) {
             SettingsPageForm {
-                Section {
-                    Toggle(isOn: $settings.preferOriginPlatformSource) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("优先使用歌曲所属原平台音源")
-                            Text("开启后先请求歌曲原属平台的官方高清流，满足期望音质则直接秒播、不额外消耗自定义源额度；不满足时再并发竞速其他平台与自定义源")
-                                .font(Theme.Typography.caption)
-                                .foregroundStyle(.secondary)
+                if settings.enhancedFeaturesEnabled {
+                    Section("音源解析策略") {
+                        settingsToggleRow(
+                            "最高音质优先（多源比对择优 + 单曲记忆）",
+                            detail: "请求高音质时等待自定义源返回结果，并记住你手动选过的高音质音源。",
+                            isOn: $settings.preferHighestQualityOverSpeed
+                        )
+                        settingsToggleRow(
+                            "优先使用歌曲所属原平台音源",
+                            detail: "先试原平台。音质达标时不消耗自定义源额度，否则再尝试其他音源。",
+                            isOn: $settings.preferOriginPlatformSource
+                        )
+                        if trackSourcePrefs.count > 0 {
+                            Button(role: .destructive) {
+                                trackSourcePrefs.clearAll()
+                                ToastCenter.shared.show("已清除所有单曲音源记忆")
+                            } label: {
+                                Label("清除单曲音源记忆（\(trackSourcePrefs.count) 首）", systemImage: "arrow.counterclockwise")
+                            }
                         }
                     }
-                    .tint(Theme.accent)
-                } header: {
-                    Text("音源解析策略")
                 }
                 CustomSourcesSection(presentation: presentation)
                 SourceRepositorySection()
@@ -529,35 +1196,18 @@ private struct StorageSettingsPage: View {
     @StateObject private var model = StorageSpaceModel()
     @State private var pendingDeletion: StorageItem?
     @State private var automaticLimitMB: Int?
-    #if os(macOS)
-    @StateObject private var directoryController = MacDownloadDirectoryController()
-    #endif
     @Environment(\.openDestination) private var openDestination
 
     var body: some View {
         SettingsPageForm {
             // On iPhone the sheet's openDestination closes settings first.
-            #if os(macOS)
-            StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
-                                 automaticLimitMB: automaticLimitMB,
-                                 directoryController: directoryController) {
-                openDestination(.downloaded)
-            }
-            #else
             StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,
                                  automaticLimitMB: automaticLimitMB) {
                 openDestination(.downloaded)
             }
-            #endif
+            StorageBudgetSection(model: model)
         }
-        #if os(macOS)
-        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
-                          automaticLimitMB: $automaticLimitMB,
-                          directoryController: directoryController)
-        #else
-        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion,
-                          automaticLimitMB: $automaticLimitMB)
-        #endif
+        .storageSpaceHost(model: model, pendingDeletion: $pendingDeletion, automaticLimitMB: $automaticLimitMB)
         .settingsPageTitle("存储空间")
     }
 }
@@ -568,7 +1218,7 @@ private struct SyncSettingsPage: View {
     var body: some View {
         SettingsPageForm { SyncSettingsSection() }
             .filePickerHost(fileImporter)
-            .settingsPageTitle("iCloud 同步")
+            .settingsPageTitle("本地同步")
     }
 }
 
@@ -579,5 +1229,21 @@ private struct AboutSettingsPage: View {
         SettingsPageForm { AboutSections(showsDisclaimer: $showsDisclaimer) }
             .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
             .settingsPageTitle("关于")
+    }
+}
+
+private struct FeatureControlsSummaryBadge: View {
+    @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var studio = AudioStudioManager.shared
+    @ObservedObject private var budget = StorageBudgetController.shared
+    @State private var defaultsRevision = 0
+
+    var body: some View {
+        let _ = (defaultsRevision, settings.showMainWindowAmbientBackground, studio.simpleEqualizer, budget.policy.enabled, budget.policy.automatic)
+        let count = FeatureControlsPage.countEnabledOptIn()
+        Text(count == 0 ? "默认清爽" : "已开 \(count) 项扩展")
+            .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
+                defaultsRevision &+= 1
+            }
     }
 }

@@ -137,7 +137,7 @@ struct MergedCollectionLibraryBanner: View {
             HStack(spacing: 8) {
                 if !store.tracks.isEmpty {
                     Button {
-                        player.play(tracks: store.tracks, source: .none)
+                        player.play(tracks: store.tracks, source: .none, context: .mergedFavorites, isRecommendation: false)
                     } label: {
                         Image(systemName: "play.fill")
                             .font(.system(size: 13, weight: .bold))
@@ -249,6 +249,7 @@ struct MergedCollectionDetailView: View {
                         tracks: filteredTracks,
                         rowIDs: filteredTracks.map { "\($0.provider.rawValue):\($0.id)" },
                         source: .none,
+                        context: selectedProvider == nil ? .mergedFavorites : nil,
                         playbackQueue: filteredTracks,
                         showsLikeButton: true
                     )
@@ -339,7 +340,7 @@ struct MergedCollectionDetailView: View {
         HStack(spacing: 10) {
             Button {
                 guard !filteredTracks.isEmpty else { return }
-                player.play(tracks: filteredTracks, source: .none)
+                player.play(tracks: filteredTracks, source: .none, context: selectedProvider == nil ? .mergedFavorites : nil, isRecommendation: false)
             } label: {
                 Label("播放全部", systemImage: "play.fill")
                     .font(.subheadline.weight(.semibold))
@@ -354,7 +355,7 @@ struct MergedCollectionDetailView: View {
             Button {
                 guard !filteredTracks.isEmpty else { return }
                 let shuffled = filteredTracks.shuffled()
-                player.play(tracks: shuffled, source: .none)
+                player.play(tracks: shuffled, source: .none, context: selectedProvider == nil ? .mergedFavorites : nil, isRecommendation: false)
             } label: {
                 Label("随机", systemImage: "shuffle")
                     .font(.subheadline.weight(.semibold))
@@ -419,7 +420,7 @@ struct MergedCollectionDetailView: View {
     private func filterChip(title: String, count: Int, provider: MusicProvider?) -> some View {
         let active = selectedProvider == provider
         return Button {
-            withAnimation(.easeInOut(duration: 0.2)) {
+            withAnimation(.snappy(duration: 0.2)) {
                 selectedProvider = provider
             }
         } label: {
@@ -478,7 +479,7 @@ struct MergedCollectionManageSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                MergedCollectionSettingsSections()
+                MergedCollectionSettingsSections(includeChorusSection: false)
                     .pageFormRows()
             }
             .pageFormStyle()
@@ -498,17 +499,122 @@ struct MergedCollectionManageSheet: View {
     }
 }
 
-// MARK: - Unified Settings Content (Merged Collection)
+// MARK: - Unified Settings Content (Merged Collection + Chorus Preview Auto-Play)
 
 struct MergedCollectionSettingsSections: View {
+    var includeChorusSection = true
+
     @ObservedObject private var settings = SettingsManager.shared
     @ObservedObject private var store = MergedCollectionStore.shared
+    @ObservedObject private var chorusLocator = ChorusLocatorService.shared
     @ObservedObject private var aggregate = AggregateMode.shared
 
     var body: some View {
+        if includeChorusSection {
+            chorusPreviewSection
+        }
         mergedCollectionCoreSection
         if settings.mergedCollectionEnabled {
             mergedPlaylistPickerSections
+        }
+    }
+
+    // MARK: - Chorus Preview Auto-Play Section
+
+    private var chorusPreviewSection: some View {
+        let scopeBinding = Binding<ChorusPreviewScope>(
+            get: { ChorusPreviewScope(rawValue: settings.chorusPreviewScopeRaw) ?? .all },
+            set: { settings.chorusPreviewScopeRaw = $0.rawValue }
+        )
+        let durationDoubleBinding = Binding<Double>(
+            get: { Double(settings.chorusPreviewDurationSeconds) },
+            set: { settings.chorusPreviewDurationSeconds = Int($0.rounded()) }
+        )
+
+        return Section {
+            Toggle(isOn: $settings.chorusPreviewModeEnabled) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("开启高潮速听连播模式")
+                    Text("切歌或听推荐时直接跳到歌曲高潮段落，播满设定时长后自动切到下一首歌的高潮继续播放")
+                        .font(Theme.Typography.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(Theme.accent)
+
+            Picker("生效范围", selection: scopeBinding) {
+                ForEach(ChorusPreviewScope.allCases) { scope in
+                    Text(scope.title).tag(scope)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("自定义高潮播放时长")
+                    Spacer()
+                    Text("\(settings.chorusPreviewDurationSeconds) 秒")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(Theme.accent)
+                }
+
+                HStack(spacing: 8) {
+                    ForEach(SettingsManager.chorusPreviewDurationPresets, id: \.self) { sec in
+                        let selected = settings.chorusPreviewDurationSeconds == sec
+                        Button {
+                            settings.chorusPreviewDurationSeconds = sec
+                        } label: {
+                            Text(sec == 60 ? "1 分钟" : "\(sec) 秒")
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(selected ? .white : .primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(
+                                    selected ? Theme.accent : Color.primary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                HStack(spacing: 12) {
+                    Text("10s")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Slider(value: durationDoubleBinding, in: 10...180, step: 5)
+                        .tint(Theme.accent)
+                    Text("180s")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+
+                Stepper(
+                    "微调时长（每次 ±5 秒）",
+                    value: $settings.chorusPreviewDurationSeconds,
+                    in: SettingsManager.chorusPreviewDurationRange,
+                    step: 5
+                )
+                .font(Theme.Typography.caption)
+            }
+            .padding(.vertical, 2)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("播放页「🔥 火苗」快捷手势说明", systemImage: "hand.tap.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("• 轻点 🔥 火苗：一键直达当前歌曲高潮段落")
+                    Text("• 手机长按 / 电脑右键 🔥 火苗：直接弹出快捷列表，可一键开关「高潮速听连播」、切换「本首听完整版」，或快速切换 15 秒 / 30 秒 / 45 秒 / 1 分钟 / 90 秒连播时长")
+                    Text("• 适用页面：普通听歌页、Folia 动态歌词底栏、车载驾驶模式及推荐页顶部「高潮速听」胶囊均支持")
+                }
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Label("音乐高潮速听连播", systemImage: "flame.fill")
+        } footer: {
+            Text("\(scopeBinding.wrappedValue.subtitle)。速听中途如果听中某首歌，把进度条拖离高潮段或长按/右键 🔥 火苗点「本首听完整版」即可安心听完这首，切下一首自动恢复高潮速听。")
         }
     }
 

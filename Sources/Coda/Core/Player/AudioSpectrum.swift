@@ -22,7 +22,7 @@ final class AudioSpectrum {
 
     /// Lock-free flag read on the real-time audio thread so FFT analysis stops
     /// completely when no visible spectrum bars or fluid background are active.
-    private nonisolated static let consumerActiveFlag: UnsafeMutablePointer<Int32> = {
+    private nonisolated(unsafe) static let consumerActiveFlag: UnsafeMutablePointer<Int32> = {
         let pointer = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
         pointer.initialize(to: 0)
         return pointer
@@ -46,9 +46,10 @@ final class AudioSpectrum {
             return !wasEmpty && isEmpty
         }
         if becameInactive {
-            Task { @MainActor in AudioSpectrum.shared.silenceForInactiveConsumers() }
+            Task { @MainActor in AudioSpectrum.shared.reset() }
         }
     }
+
     /// Replaced for each new item rather than cleared.
     ///
     /// The outgoing track's tap keeps running until its player item is actually
@@ -114,6 +115,37 @@ final class AudioSpectrum {
         set { samplingEnabled.withLock { $0 = newValue } }
     }
 
+    private var isBackgroundBypassed = false
+    private var isPowerSaverBypassed = false
+    private var isDemandBypassed = false
+    private var isThermalBypassed = false
+
+    private func recomputeSamplingEnabled() {
+        let enabled = !isBackgroundBypassed && !isPowerSaverBypassed && !isDemandBypassed && !isThermalBypassed
+        Self.isSamplingEnabled = enabled
+        if !enabled { store.reset() }
+    }
+
+    func setBackgroundBypass(_ bypass: Bool) {
+        isBackgroundBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setPowerSaverBypass(_ bypass: Bool) {
+        isPowerSaverBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setDemandBypass(_ bypass: Bool) {
+        isDemandBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
+    func setThermalBypass(_ bypass: Bool) {
+        isThermalBypassed = bypass
+        recomputeSamplingEnabled()
+    }
+
     /// An isolated analyzer for a deck whose audio is not yet the displayed track
     /// (for example an AutoMix standby deck). Feed buffers into `sink` without
     /// disturbing the currently playing track, then hand the UI over via
@@ -158,10 +190,6 @@ final class AudioSpectrum {
     /// pausing shouldn't make a tapped track look untappable when it resumes.
     func reset() {
         store.reset()
-    }
-
-    private func silenceForInactiveConsumers() {
-        store.silenceLevels()
     }
 }
 
@@ -243,7 +271,6 @@ private final class SpectrumStore: @unchecked Sendable {
     private let realp: UnsafeMutablePointer<Float>
     private let imagp: UnsafeMutablePointer<Float>
     private let magnitudes: UnsafeMutablePointer<Float>
-    private let compressedMagnitudes: UnsafeMutablePointer<Float>
     private let fftSetup: FFTSetup?
     private let previousMagnitudes: UnsafeMutablePointer<Float>
     /// This frame's log-compressed magnitudes, and their rise over the last.
@@ -257,11 +284,6 @@ private final class SpectrumStore: @unchecked Sendable {
 
     /// Source format, learned in the tap's prepare callback.
     private var sampleRate: Double = 44_100
-    private var effectiveSampleRate: Double = 44_100
-    private var decimationStep = 1
-    private var decimationAccum: Float = 0
-    private var decimationCount = 0
-    private var wasConsuming = false
     private var channelCount = 2
     private var isInterleaved = true
 
@@ -288,8 +310,6 @@ private final class SpectrumStore: @unchecked Sendable {
         realp = .allocate(capacity: Self.binCount)
         imagp = .allocate(capacity: Self.binCount)
         magnitudes = .allocate(capacity: Self.binCount)
-        compressedMagnitudes = .allocate(capacity: Self.binCount)
-        compressedMagnitudes.initialize(repeating: 0, count: Self.binCount)
         previousMagnitudes = .allocate(capacity: Self.binCount)
         previousMagnitudes.initialize(repeating: 0, count: Self.binCount)
         compressed = .allocate(capacity: Self.binCount)
@@ -330,7 +350,6 @@ private final class SpectrumStore: @unchecked Sendable {
         realp.deallocate()
         imagp.deallocate()
         magnitudes.deallocate()
-        compressedMagnitudes.deallocate()
         binLo.deallocate()
         binHi.deallocate()
         windowHiDB.deallocate()
@@ -364,14 +383,6 @@ private final class SpectrumStore: @unchecked Sendable {
         liveFlag.pointee = 0
     }
 
-    func silenceLevels() {
-        for i in 0..<Self.totalBands {
-            levels[i] = 0
-        }
-        _ = onsets.take(now: ProcessInfo.processInfo.systemUptime)
-        liveFlag.pointee = 0
-    }
-
     // MARK: PCM input
 
     /// Analyze one buffer from the engine's mixer tap.
@@ -380,7 +391,7 @@ private final class SpectrumStore: @unchecked Sendable {
     /// first buffer of the list either way, which is the left channel there and
     /// the interleaved frames if the format ever changes under us.
     func ingest(_ buffer: AVAudioPCMBuffer) {
-        guard AudioSpectrum.isSamplingEnabled && AudioSpectrum.hasActiveConsumers else { return }
+        guard AudioSpectrum.isSamplingEnabled else { return }
         adoptIfNeeded(buffer.format.streamDescription.pointee)
         process(buffer.mutableAudioBufferList, frames: Int(buffer.frameLength))
     }
@@ -399,18 +410,13 @@ private final class SpectrumStore: @unchecked Sendable {
     private func adopt(format: AudioStreamBasicDescription) {
         reset()
         sampleRate = format.mSampleRate > 0 ? format.mSampleRate : 44_100
-        // Decimate 88.2/96/176.4/192 kHz Hi-Res streams down to ~44.1–48 kHz so FFT
-        // rate stays bounded (~86–94 Hz instead of 375 Hz) and low-frequency bins
-        // retain sharp bass resolution.
-        decimationStep = sampleRate > 64_000 ? max(1, Int((sampleRate / 48_000).rounded())) : 1
-        effectiveSampleRate = sampleRate / Double(decimationStep)
         channelCount = max(1, Int(format.mChannelsPerFrame))
         isInterleaved = (format.mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0
 
         // Resolve each band to bin indices once, here, so the process callback
         // touches nothing but plain buffers — iterating a Swift array of tuples
         // on a real-time thread risks retain traffic and lazy-init locks.
-        let binWidth = Float(effectiveSampleRate) / Float(Self.fftSize)
+        let binWidth = Float(sampleRate) / Float(Self.fftSize)
         for i in 0..<Self.totalBands {
             let band = Self.bandEdges[i]
             binLo[i] = Int32(max(1, Int(band.low / binWidth)))
@@ -581,17 +587,11 @@ private final class SpectrumStore: @unchecked Sendable {
         var scale: Float = 1.0 / Float(2 * n)
         vDSP_vsmul(magnitudes, 1, &scale, magnitudes, 1, vDSP_Length(Self.binCount))
 
-        // Vectorized log1p(magnitudes * 1000) once across all bins via Accelerate.
-        var logScale: Float = 1000
-        vDSP_vsmul(magnitudes, 1, &logScale, compressedMagnitudes, 1, vDSP_Length(Self.binCount))
-        var count = Int32(Self.binCount)
-        vvlog1pf(compressedMagnitudes, compressedMagnitudes, &count)
-
         var sawSignal = false
 
         // Smoothing coefficients derived from elapsed time, so the envelope
         // behaves the same whatever buffer size the tap hands us.
-        let dt = Float(take) / Float(effectiveSampleRate)
+        let dt = Float(take) / Float(sampleRate)
         let attackCoefficient = 1 - expf(-dt / Self.attackSeconds)
         let releaseCoefficient = 1 - expf(-dt / Self.releaseSeconds)
         let relax = Self.windowRelaxDBPerSecond * dt
