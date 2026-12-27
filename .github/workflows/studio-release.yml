@@ -2,6 +2,12 @@ name: Studio iOS IPA Build (my-ui)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label (macos-15 / macos-26)"
+        required: false
+        default: "macos-15"
+        type: string
   push:
     tags:
       - "v*-my-ui-studio*"
@@ -17,7 +23,7 @@ env:
 
 jobs:
   build-ios:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
