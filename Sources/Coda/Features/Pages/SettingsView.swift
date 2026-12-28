@@ -23,8 +23,6 @@ enum SettingsPage: Hashable {
     case widget
     #endif
     case listenTogether
-    case featureControls
-    case featureGuide
     case about
     case licenses
 }
@@ -79,8 +77,6 @@ struct SettingsView: View {
             }
 
             Section {
-                SettingsPageLink(page: .featureGuide, title: "使用说明与功能百科", systemImage: "book")
-                SettingsPageLink(page: .featureControls, title: "功能开关", systemImage: "switch.2")
                 SettingsPageLink(page: .customBackground, title: "自定义背景", systemImage: "photo.on.rectangle.angled") {
                     Text(CustomBackgroundStore.shared.isActive ? "已开启" : "已关闭")
                 }
@@ -149,8 +145,6 @@ struct SettingsPageView: View {
         case .widget: WidgetSettingsPage()
         #endif
         case .listenTogether: ListenTogetherSheet()
-        case .featureControls: FeatureControlsPage()
-        case .featureGuide: FeatureGuidePage()
         case .about: AboutSettingsPage()
         case .licenses: OpenSourceLicensesView()
         }
@@ -487,7 +481,6 @@ private struct AudioAndCacheSettingsPage: View {
             PlaybackEnhancementSettingsSection()
 
             Section {
-                Toggle("最高音质优先多源比对", isOn: $settings.preferHighestQualityOverSpeed)
                 Toggle("多平台原生 MV", isOn: $settings.mvFeatureEnabled)
                 if settings.mvFeatureEnabled {
                     Picker("MV 默认画质", selection: $settings.mvPreferredQuality) {
@@ -645,6 +638,7 @@ private struct MergedRoamingSettingsPage: View {
 
 private struct CustomSourcesSettingsPage: View {
     @ObservedObject private var settings = SettingsManager.shared
+    @ObservedObject private var trackSourcePrefs = TrackSourcePreferenceStore.shared
     @StateObject private var presentation = CustomSourcesPresentation()
     @StateObject private var fileImporter = FilePicker()
 
@@ -653,6 +647,15 @@ private struct CustomSourcesSettingsPage: View {
         VStack(spacing: 0) {
             SettingsPageForm {
                 Section {
+                    Toggle(isOn: $settings.preferHighestQualityOverSpeed) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("最高音质优先（多源比对择优 + 单曲记忆）")
+                            Text("请求高音质时等待自定义源返回结果，并记住你手动选过的高音质音源。")
+                                .font(Theme.Typography.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .tint(Theme.accent)
                     Toggle(isOn: $settings.preferOriginPlatformSource) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text("优先使用歌曲所属原平台音源")
@@ -662,6 +665,14 @@ private struct CustomSourcesSettingsPage: View {
                         }
                     }
                     .tint(Theme.accent)
+                    if trackSourcePrefs.count > 0 {
+                        Button(role: .destructive) {
+                            trackSourcePrefs.clearAll()
+                            ToastCenter.shared.show("已清除所有单曲音源记忆")
+                        } label: {
+                            Label("清除单曲音源记忆（\(trackSourcePrefs.count) 首）", systemImage: "arrow.counterclockwise")
+                        }
+                    }
                 } header: {
                     Text("音源解析策略")
                 }

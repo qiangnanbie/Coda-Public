@@ -2075,6 +2075,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             Divider()
         }
         LyricsSourceMenu()
+        sourcePreferenceButton
         if showsLyricsAdjustment {
             lyricsTimingControls
         }
@@ -2170,6 +2171,7 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
 
         Divider()
         LyricsSourceMenu()
+        sourcePreferenceButton
         if showsLyricsAdjustment {
             Divider()
             lyricsTimingControls
@@ -2180,6 +2182,19 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         }
         SleepTimerMenu(player: player)
         #endif
+    }
+
+    @ViewBuilder
+    private var sourcePreferenceButton: some View {
+        Button {
+            #if os(macOS)
+            showsMorePopover = false
+            #endif
+            MeteredDownloadCenter.shared.playbackSourceRequest = DownloadSourceRequest(track: track)
+        } label: {
+            Label("音源优选", systemImage: "slider.horizontal.3")
+        }
+        .disabled(player.currentTrack?.id != track.id)
     }
 
     @ViewBuilder
