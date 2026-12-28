@@ -947,7 +947,7 @@ final class SettingsManager: ObservableObject {
     static let mainWindowAmbientBackgroundIntensityRange = 0.5...1.5
 
     /// Retained for compatibility with existing views and older sync records.
-    @Published private(set) var showMainWindowAmbientBackground = false
+    @Published var showMainWindowAmbientBackground = false
 
     /// Multiplier applied to the main interface's artwork tint.
     @Published var mainWindowAmbientBackgroundIntensity: Double {
@@ -1030,7 +1030,7 @@ final class SettingsManager: ObservableObject {
         if let v = defaults.string(forKey: Keys.lockScreenLeftActionStyle).flatMap(LockScreenLeftActionStyle.init) { lockScreenLeftActionStyle = v }
         if let v = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) { playbackSourceMode = v }
         if let v = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) { appearance = v }
-        if let v = defaults.object(forKey: Keys.annotation) as? String.self, let parsed = LyricsAnnotation(rawValue: v) { lyricsAnnotation = parsed }
+        if let v = defaults.object(forKey: Keys.annotation) as? String, let parsed = LyricsAnnotation(rawValue: v) { lyricsAnnotation = parsed }
         if let v = defaults.object(forKey: Keys.enhancedFeaturesEnabled) as? Bool { enhancedFeaturesEnabled = v }
         if let v = defaults.object(forKey: Keys.mvFeatureEnabled) as? Bool { mvFeatureEnabled = v }
         if let v = defaults.object(forKey: Keys.autoPlayOnLaunchEnabled) as? Bool { autoPlayOnLaunchEnabled = v }
