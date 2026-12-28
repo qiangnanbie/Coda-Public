@@ -782,6 +782,13 @@ private struct TrackRowContextMenuContent: View {
         }
         .disabled(payload.needsNetwork || !payload.isPlayable)
         TrackDownloadActions(track: track, showsIcons: true)
+        if SettingsManager.shared.enhancedFeaturesEnabled && SettingsManager.shared.mvFeatureEnabled {
+            Button {
+                MusicVideoPresentationController.shared.open(for: track)
+            } label: {
+                Label("播放 MV", systemImage: "film")
+            }
+        }
         Button {
             player.addToPlayNext(track)
         } label: {

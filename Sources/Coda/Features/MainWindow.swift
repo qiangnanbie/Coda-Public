@@ -736,6 +736,7 @@ struct MainWindow: View {
             #endif
             .loginSheet(isPresented: $showLogin)
             .modifier(FirstLaunchOnboarding())
+            .modifier(MusicVideoPresentationHost())
             #if os(macOS)
             // iOS presents Now Playing exclusively in IOSMainWindow. Adding it
             // here as well leaves a second player visible behind a dragged cover.
@@ -903,12 +904,17 @@ struct MainWindow: View {
         }
         #if os(iOS)
         .backgroundPreferenceValue(AppPageBackgroundKey.self) { color in
-            (color ?? Theme.LikedMusic.background(colorScheme))
+            (CustomBackgroundStore.shared.isActive
+                ? Color.clear
+                : (color ?? Theme.LikedMusic.background(colorScheme)))
                 .ignoresSafeArea(.container)
         }
         #endif
         .coordinateSpace(name: "mainWindow")
         #if os(macOS)
+        .modifier(CrashReportPromptModifier())
+        .modifier(ListenTogetherHostModifier())
+        .onAppear { CrashReportManager.shared.install() }
         .background(MainWindowConfigurator(showsNowPlaying: playerChrome.showNowPlaying,
                                            titleBox: titleBox,
                                            resolveBrowsingTitle: resolvedBrowsingWindowTitle,
@@ -925,6 +931,7 @@ struct MainWindow: View {
         .environment(\.openDestination, destinationRouter.action(openDestination))
         #if os(macOS)
         .modifier(PlaybackLifecycle())
+            .modifier(ReadingLayout())
         #endif
         .onReceive(NotificationCenter.default.publisher(for: .showDownloadedMusic)) { _ in
             openDestination(.downloaded)
@@ -1053,7 +1060,7 @@ struct MainWindow: View {
                     .zIndex(1)
             }
         }
-        .background(Theme.LikedMusic.background(colorScheme))
+        .background(CustomBackgroundPageSurface(fallback: Theme.LikedMusic.background(colorScheme), clearsOnMac: false))
         #endif
     }
 

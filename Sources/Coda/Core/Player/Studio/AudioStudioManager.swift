@@ -14,6 +14,8 @@ final class AudioStudioManager: ObservableObject {
 
     private struct PersistedState: Codable {
         var fxEnabled: Bool = false
+        var equalizerEnabled = true
+        var simpleEqualizer = false
         var selectedPresetID: String = AudioEffectPreset.flat.id
         var eqGains: [Float] = [Float](repeating: 0, count: 10)
         var preampDB: Float = 0
@@ -36,6 +38,8 @@ final class AudioStudioManager: ObservableObject {
 
         init(
             fxEnabled: Bool = false,
+            equalizerEnabled: Bool = true,
+            simpleEqualizer: Bool = false,
             selectedPresetID: String = AudioEffectPreset.flat.id,
             eqGains: [Float] = [Float](repeating: 0, count: 10),
             preampDB: Float = 0,
@@ -57,6 +61,8 @@ final class AudioStudioManager: ObservableObject {
             customTuningPresets: [ProTuningPreset] = []
         ) {
             self.fxEnabled = fxEnabled
+            self.equalizerEnabled = equalizerEnabled
+            self.simpleEqualizer = simpleEqualizer
             self.selectedPresetID = selectedPresetID
             self.eqGains = eqGains
             self.preampDB = preampDB
@@ -81,6 +87,8 @@ final class AudioStudioManager: ObservableObject {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             fxEnabled = try c.decodeIfPresent(Bool.self, forKey: .fxEnabled) ?? false
+            equalizerEnabled = try c.decodeIfPresent(Bool.self, forKey: .equalizerEnabled) ?? true
+            simpleEqualizer = try c.decodeIfPresent(Bool.self, forKey: .simpleEqualizer) ?? false
             selectedPresetID = try c.decodeIfPresent(String.self, forKey: .selectedPresetID) ?? AudioEffectPreset.flat.id
             eqGains = try c.decodeIfPresent([Float].self, forKey: .eqGains) ?? [Float](repeating: 0, count: 10)
             preampDB = try c.decodeIfPresent(Float.self, forKey: .preampDB) ?? 0
@@ -107,7 +115,9 @@ final class AudioStudioManager: ObservableObject {
 
     // MARK: - Published FX State
 
-    @Published var fxEnabled: Bool = false { didSet { persistAndBroadcast() } }
+    @Published var fxEnabled: Bool = false { didSet { if !isBatchUpdating { broadcast(); persistState(immediate: true) } } }
+    @Published var equalizerEnabled = true { didSet { if !isBatchUpdating { broadcast(); persistState(immediate: true) } } }
+    @Published var simpleEqualizer = false { didSet { if !isBatchUpdating { persistState(immediate: true) } } }
     @Published var selectedPresetID: String = AudioEffectPreset.flat.id
     @Published var eqGains: [Float] = [Float](repeating: 0, count: 10) { didSet { persistAndBroadcast() } }
     @Published var preampDB: Float = 0 { didSet { persistAndBroadcast() } }
@@ -140,7 +150,7 @@ final class AudioStudioManager: ObservableObject {
             persistAndBroadcast()
         }
     }
-    @Published var rememberPerTrackTuning: Bool = true { didSet { persistState() } }
+    @Published var rememberPerTrackTuning: Bool = true { didSet { persistState(immediate: true) } }
     @Published private(set) var customTuningPresets: [ProTuningPreset] = []
     @Published private(set) var currentTrackTheory: TrackTheoryInfo?
     @Published private(set) var isAnalyzingTheory: Bool = false
@@ -165,20 +175,22 @@ final class AudioStudioManager: ObservableObject {
 
     var currentRenderConfiguration: StudioRenderConfiguration {
         let useFX = fxEnabled
+        // Bypassing the equalizer leaves the other effects and their stored controls intact.
+        let useEQ = useFX && equalizerEnabled
         // Combine active preset EQ + Device Optimization compensation smoothly.
         var combinedEQ = [Float](repeating: 0, count: 10)
         let devOffsets = deviceProfile.eqOffsets
         var maxPositiveBoost: Float = 0
         for i in 0..<10 {
-            let base = useFX && i < eqGains.count ? eqGains[i] : 0
-            let dev = useFX ? devOffsets[i] : 0
+            let base = useEQ && i < eqGains.count ? eqGains[i] : 0
+            let dev = useEQ ? devOffsets[i] : 0
             let sum = min(max(base + dev, -12), 12)
             combinedEQ[i] = sum
             if sum > maxPositiveBoost { maxPositiveBoost = sum }
         }
         // Automatic headroom guard when EQ boosts stack with device optimization.
         let autoHeadroom: Float = maxPositiveBoost > 4.0 ? -(maxPositiveBoost - 4.0) * 0.45 : 0
-        let totalPreamp = useFX ? min(max(preampDB + autoHeadroom, -12), 6) : 0
+        let totalPreamp = useEQ ? min(max(preampDB + autoHeadroom, -12), 6) : 0
 
         let combinedWidth: Float = {
             let fxW = useFX ? (effectStereoWidth + deviceProfile.stereoWidthBoost) : 1.0
@@ -235,7 +247,7 @@ final class AudioStudioManager: ObservableObject {
         isBatchUpdating = true
         selectedPresetID = preset.id
         fxEnabled = preset.id != AudioEffectPreset.flat.id
-        eqGains = preset.eqGains
+        eqGains = preset.eqGains.count == 10 ? preset.eqGains : [Float](repeating: 0, count: 10)
         preampDB = preset.preampDB
         reverbKind = preset.reverbKind
         reverbWetMix = preset.reverbWetMix
@@ -297,7 +309,7 @@ final class AudioStudioManager: ObservableObject {
         )
         customPresets.append(preset)
         selectedPresetID = preset.id
-        persistState()
+        persistState(immediate: true)
         return preset
     }
 
@@ -306,7 +318,7 @@ final class AudioStudioManager: ObservableObject {
         if selectedPresetID == id {
             selectedPresetID = AudioEffectPreset.flat.id
         }
-        persistState()
+        persistState(immediate: true)
     }
 
     // MARK: - Pro Tuning & Per-Track Memory
@@ -323,7 +335,7 @@ final class AudioStudioManager: ObservableObject {
         clean.abLoopStart = nil
         clean.abLoopEnd = nil
         customTuningPresets.append(ProTuningPreset(id: UUID().uuidString, name: title, settings: clean))
-        persistState()
+        persistState(immediate: true)
     }
 
     func applyTuningPreset(_ preset: ProTuningPreset) {
@@ -336,7 +348,7 @@ final class AudioStudioManager: ObservableObject {
 
     func deleteTuningPreset(_ id: String) {
         customTuningPresets.removeAll { $0.id == id }
-        persistState()
+        persistState(immediate: true)
     }
 
     /// Sets speed so playback matches a desired target BPM based on detected original BPM.
@@ -383,12 +395,17 @@ final class AudioStudioManager: ObservableObject {
 
     // MARK: - Track Switching & On-Demand BPM/Key Analysis
 
+    private var saveTask: Task<Void, Never>?
+    private static let persistenceQueue = DispatchQueue(label: "wow.caicai.coda.audio-studio.io", qos: .utility)
+
     func handleTrackChanged(trackKey: String?, localFileURL: URL?) {
         activeTrackKey = trackKey
         analysisTask?.cancel()
         analysisTask = nil
 
-        if rememberPerTrackTuning, let key = trackKey, let saved = trackTunings[key] {
+        let legacyKey = trackKey?.replacingOccurrences(of: ":", with: "_")
+        let savedTuning = trackKey.flatMap { trackTunings[$0] } ?? legacyKey.flatMap { trackTunings[$0] }
+        if rememberPerTrackTuning, let saved = savedTuning {
             isBatchUpdating = true
             tuning = saved
             isBatchUpdating = false
@@ -407,15 +424,16 @@ final class AudioStudioManager: ObservableObject {
             broadcast()
         }
 
-        if let key = trackKey, let cached = theoryCache[key] {
+        let cachedTheory = trackKey.flatMap { theoryCache[$0] } ?? legacyKey.flatMap { theoryCache[$0] }
+        if let cached = cachedTheory {
             currentTrackTheory = cached
             isAnalyzingTheory = false
         } else {
             currentTrackTheory = nil
             isAnalyzingTheory = false
-            if let key = trackKey, let localFileURL {
-                analyzeTheoryIfNeeded(trackKey: key, fileURL: localFileURL)
-            }
+            // Theory BPM/Key analysis now runs on demand when the Audio Studio sheet requests it
+            // rather than decoding 90s of audio on every ordinary track switch.
+            _ = localFileURL
         }
     }
 
@@ -466,11 +484,18 @@ final class AudioStudioManager: ObservableObject {
         persistState()
     }
 
+    func reloadFromDisk() {
+        loadPersistedState()
+        objectWillChange.send()
+    }
+
     private func loadPersistedState() {
         guard let data = try? Data(contentsOf: fileURL),
               let saved = try? JSONDecoder().decode(PersistedState.self, from: data) else { return }
         isBatchUpdating = true
         fxEnabled = saved.fxEnabled
+        equalizerEnabled = saved.equalizerEnabled
+        simpleEqualizer = saved.simpleEqualizer
         selectedPresetID = saved.selectedPresetID
         eqGains = saved.eqGains.count == 10 ? saved.eqGains : [Float](repeating: 0, count: 10)
         preampDB = saved.preampDB
@@ -493,9 +518,33 @@ final class AudioStudioManager: ObservableObject {
         isBatchUpdating = false
     }
 
-    private func persistState() {
+    private func persistState(immediate: Bool = false) {
+        saveTask?.cancel()
+        saveTask = nil
+        if immediate {
+            writeSnapshot(synchronous: true)
+            return
+        }
+        saveTask = Task { @MainActor [weak self] in
+            // Coalesce rapid EQ / pitch slider drags so main thread performs zero synchronous disk IO.
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled, let self else { return }
+            self.writeSnapshot(synchronous: false)
+        }
+    }
+
+    func flushPendingSave() {
+        guard saveTask != nil else { return }
+        saveTask?.cancel()
+        saveTask = nil
+        writeSnapshot(synchronous: true)
+    }
+
+    private func writeSnapshot(synchronous: Bool) {
         let state = PersistedState(
             fxEnabled: fxEnabled,
+            equalizerEnabled: equalizerEnabled,
+            simpleEqualizer: simpleEqualizer,
             selectedPresetID: selectedPresetID,
             eqGains: eqGains,
             preampDB: preampDB,
@@ -516,11 +565,19 @@ final class AudioStudioManager: ObservableObject {
             trackTunings: trackTunings,
             customTuningPresets: customTuningPresets
         )
-        do {
-            let data = try JSONEncoder().encode(state)
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            Self.log.error("Failed to save audio studio state: \(error.localizedDescription, privacy: .public)")
+        let targetURL = fileURL
+        let work = {
+            do {
+                let data = try JSONEncoder().encode(state)
+                try data.write(to: targetURL, options: .atomic)
+            } catch {
+                Self.log.error("Failed to save audio studio state: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if synchronous {
+            Self.persistenceQueue.sync(execute: work)
+        } else {
+            Self.persistenceQueue.async(execute: work)
         }
     }
 }

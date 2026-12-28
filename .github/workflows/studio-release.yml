@@ -2,22 +2,28 @@ name: Studio iOS IPA Build (my-ui)
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: string
   push:
     tags:
-      - "v*-my-ui-studio*"
+      - "v*-my-ui*"
 
 permissions:
   contents: write
 
 env:
   APP_NAME: Coda
-  VERSION: "0.1.7-my-ui-studio.9"
-  BUILD_NUMBER: "117"
+  VERSION: "1.6.0-my-ui"
+  BUILD_NUMBER: "133"
   DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
 
 jobs:
   build-ios:
-    runs-on: macos-15-intel
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +43,7 @@ jobs:
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-dd" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-            MARKETING_VERSION="0.1.7" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            MARKETING_VERSION="1.6.0" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             build 2>&1 | tee "$RUNNER_TEMP/xcodebuild.log"
           APP="$RUNNER_TEMP/ios-dd/Build/Products/Release-iphoneos/CodaIOS.app"
           test -d "$APP"
@@ -63,6 +69,6 @@ jobs:
             gh release upload "$TAG" dist/*.ipa --clobber
           else
             gh release create "$TAG" dist/*.ipa \
-              --title "Coda 0.1.7 my-ui + 上游 0.1.703/0.1.704 同步（不含均衡器与 K 歌）" \
-              --notes "同步 zhay1/Coda-Public 0.1.703（不含音效均衡器与 K 歌）与 0.1.704：歌手艺术字 Logo、Siri 快捷指令与后台自动化、控制中心/锁屏歌单推荐卡片、详情页头图动态高斯模糊与滚动动效、逐字歌词性能优化、缓存转存后清理、默认无缝播放、搜索页标题修复、缓存缺失片段补齐；0.1.704 修复 iOS 16 播放无声与横屏 UI 问题。保留专业音效 Studio、融合与聚合漫游 2.0、自定义源管理、锁屏全屏封面、底栏实时歌词、专属精选小方块与智能切换音频共存。"
+              --title "Coda 1.6.0 南离定制版（移植 1.5.0 / 1.6.0 全部更新）" \
+              --notes "在保留本仓库原有功能与界面的基础上，移植上游 91vrvd/Coda 1.5.0 与 1.6.0 的全部更新：多平台原生高清 MV、全平台听歌数据导入、可搜索功能百科、省电默认项、锁屏动效封面与深度控制、设置页重构与功能开关/搜索、全界面自定义背景、桌面小组件与 120Hz 支持、三范围听歌报告、一起听、闪退反馈、本地同步一键备份恢复、统一播放模式/智能漫游/快捷歌单切换/播放增强、存储预算、插件能力权限、缓存导出与十余项社区修复。保留专业音效 Studio、融合与聚合漫游 2.0、自定义源管理、锁屏封面、底栏实时歌词、Siri 快捷指令、控制中心媒体建议、歌手页艺术字 Logo、本地导入音乐扫描等原有能力；不包含 7obu AI 助手。关于页与发布署名：南离 / GitHub qiangnanbie。"
           fi

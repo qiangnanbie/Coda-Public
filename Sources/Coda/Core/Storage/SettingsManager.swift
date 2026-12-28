@@ -213,6 +213,74 @@ enum PlaybackQualityLevel: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum MVPreferredQuality: String, CaseIterable, Identifiable, Codable, Sendable {
+    case p1080 = "1080"
+    case p720 = "720"
+    case p480 = "480"
+    var id: String { rawValue }
+    var resolutionValue: Int { Int(rawValue) ?? 1080 }
+    var displayName: String {
+        switch self {
+        case .p1080: return "1080P 超清"
+        case .p720: return "720P 高清"
+        case .p480: return "480P 流畅"
+        }
+    }
+}
+
+enum MVPresentationStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case embedded
+    case background
+    case standalone
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .embedded: return "全幅融入播放页（横版影院全幅 · 竖屏全幅配歌词）"
+        case .background: return "仅竖屏全幅动态背景"
+        case .standalone: return "独立全屏视频窗口"
+        }
+    }
+    var shortName: String {
+        switch self {
+        case .embedded: return "嵌入播放页"
+        case .background: return "动态背景"
+        case .standalone: return "独立播放器"
+        }
+    }
+}
+
+enum MVAudioSourceMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case followTrackAudio
+    case mvOriginalAudio
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .followTrackAudio: return "跟随歌曲高音质音源（MV 静音同步）"
+        case .mvOriginalAudio: return "直接使用 MV 原声音轨（原声直出）"
+        }
+    }
+    var shortName: String {
+        switch self {
+        case .followTrackAudio: return "歌曲音源"
+        case .mvOriginalAudio: return "MV 原声"
+        }
+    }
+}
+
+enum LockScreenLeftActionStyle: String, CaseIterable, Identifiable, Sendable {
+    case likeAndModeMenu
+    case modeCycleOnly
+    case likeOnly
+    var id: String { rawValue }
+    var displayName: String {
+        switch self {
+        case .likeAndModeMenu: return "喜欢 + 切换播放模式菜单（···）"
+        case .modeCycleOnly: return "一键切换随机 / 播放模式"
+        case .likeOnly: return "仅喜欢收藏（★）"
+        }
+    }
+}
+
 @MainActor
 final class SettingsManager: ObservableObject {
     static let shared = SettingsManager()
@@ -227,6 +295,23 @@ final class SettingsManager: ObservableObject {
         static let autoPreferSource = "settings.autoPreferSource"  // replaced by `sourceMode`
         static let sourceMode = "settings.playbackSourceMode"
         static let preferOriginPlatformSource = "settings.preferOriginPlatformSource"
+        static let preferHighestQualityOverSpeed = "settings.preferHighestQualityOverSpeed"
+        static let unifiedPlaybackControlsEnabled = "settings.unifiedPlaybackControlsEnabled"
+        static let lockScreenLiveActivityControlsEnabled = "settings.lockScreenLiveActivityControlsEnabled.v2"
+        static let lockScreenLeftActionStyle = "settings.lockScreenLeftActionStyle"
+        static let mvFeatureEnabled = "settings.mvFeatureEnabled.v2"
+        static let mvAsDynamicBackgroundEnabled = "settings.mvAsDynamicBackgroundEnabled"
+        static let mvPreferredQuality = "settings.mvPreferredQuality"
+        static let mvPresentationStyle = "settings.mvPresentationStyle"
+        static let mvAudioSourceMode = "settings.mvAudioSourceMode"
+        static let mvSyncWithLyricsAndProgress = "settings.mvSyncWithLyricsAndProgress"
+        static let mvAutoFollowNextTrack = "settings.mvAutoFollowNextTrack.v2"
+        static let autoPlayOnLaunchEnabled = "settings.autoPlayOnLaunchEnabled"
+        static let enhancedFeaturesEnabled = "settings.enhancedFeaturesEnabled"
+        static let lowPowerMode = "settings.lowPowerMode"
+        static let homeSnapshotCacheEnabled = "settings.homeSnapshotCacheEnabled"
+        static let highResCoverDisplayEnabled = "settings.highResCoverDisplayEnabled"
+        static let mvActionBarMigratedV1 = "settings.mvActionBarMigratedV1"
         static let wifiQuality = "settings.wifiPlaybackQuality"
         static let cellularQuality = "settings.cellularPlaybackQuality"
         static let downloadQuality = "settings.downloadQuality"
@@ -285,6 +370,7 @@ final class SettingsManager: ObservableObject {
         static let aggregateRoamingWeights = "settings.aggregateRoamingWeights"
         static let aggregateRoamingTasteBoostEnabled = "settings.aggregateRoamingTasteBoostEnabled"
         static let compactFeaturedCards = "settings.compactFeaturedCards"
+        static let listeningStatsEnabled = "settings.listeningStatsEnabled"
         static let featuredCardOrder = "settings.featuredCardOrder"
     }
 
@@ -329,6 +415,14 @@ final class SettingsManager: ObservableObject {
 
     /// Asks for the spatial mix (Dolby Atmos and the like) first, whatever
     /// the slider says, and plays the slider's tier when a song has none.
+    @Published var splitPlaybackQuality = PlaybackEnhancements.splitsNetworks() {
+        didSet {
+            UserDefaults.standard.set(splitPlaybackQuality, forKey: PlaybackEnhancements.networkQuality)
+            if knowsNetwork { updateNetwork(metered: lastMeteredNetwork) }
+        }
+    }
+    private var lastMeteredNetwork = false
+
     @Published var preferSpatialAudio: Bool {
         didSet { RunLog.setting("优先空间音频", oldValue, preferSpatialAudio); UserDefaults.standard.set(preferSpatialAudio, forKey: Keys.preferSpatialAudio) }
     }
@@ -370,10 +464,12 @@ final class SettingsManager: ObservableObject {
         applyActiveLevel()
         RunLog.info(.settings, "当前网络：桌面端默认，期望音质 \(activePlaybackQuality.title)")
         #else
-        guard !knowsNetwork || metered != usesCellularQuality else { return }
+        lastMeteredNetwork = metered
+        let useCellular = splitPlaybackQuality && metered
+        guard !knowsNetwork || useCellular != usesCellularQuality else { return }
         let previous = activePlaybackQuality
         knowsNetwork = true
-        usesCellularQuality = metered
+        usesCellularQuality = useCellular
         applyActiveLevel()
         let level = activePlaybackQuality
         RunLog.info(.settings, "当前网络：\(metered ? "蜂窝/计费网络" : "Wi-Fi/常规网络")，期望音质 \(level.title)")
@@ -599,8 +695,62 @@ final class SettingsManager: ObservableObject {
         }
     }
 
-    /// Shake the device to flip between portrait and landscape, even with
-    /// the system orientation lock on.
+    @Published var preferHighestQualityOverSpeed: Bool {
+        didSet {
+            RunLog.setting("最高音质优先多源比对", oldValue, preferHighestQualityOverSpeed)
+            UserDefaults.standard.set(preferHighestQualityOverSpeed, forKey: Keys.preferHighestQualityOverSpeed)
+        }
+    }
+
+    @Published var mvFeatureEnabled: Bool {
+        didSet {
+            RunLog.setting("多平台原生 MV 播放", oldValue, mvFeatureEnabled)
+            UserDefaults.standard.set(mvFeatureEnabled, forKey: Keys.mvFeatureEnabled)
+            if !mvFeatureEnabled {
+                mvAsDynamicBackgroundEnabled = false
+                NowPlayingMVController.shared.teardownCompletely(player: PlayerService.shared)
+                MusicVideoService.shared.clearCache()
+            }
+        }
+    }
+
+    @Published var mvAsDynamicBackgroundEnabled: Bool {
+        didSet {
+            RunLog.setting("MV 作为播放页动态背景", oldValue, mvAsDynamicBackgroundEnabled)
+            UserDefaults.standard.set(mvAsDynamicBackgroundEnabled, forKey: Keys.mvAsDynamicBackgroundEnabled)
+        }
+    }
+
+    @Published var mvPreferredQuality: MVPreferredQuality {
+        didSet { UserDefaults.standard.set(mvPreferredQuality.rawValue, forKey: Keys.mvPreferredQuality) }
+    }
+
+    @Published var mvPresentationStyle: MVPresentationStyle {
+        didSet { UserDefaults.standard.set(mvPresentationStyle.rawValue, forKey: Keys.mvPresentationStyle) }
+    }
+
+    @Published var mvAudioSourceMode: MVAudioSourceMode {
+        didSet { UserDefaults.standard.set(mvAudioSourceMode.rawValue, forKey: Keys.mvAudioSourceMode) }
+    }
+
+    @Published var mvSyncWithLyricsAndProgress: Bool {
+        didSet { UserDefaults.standard.set(mvSyncWithLyricsAndProgress, forKey: Keys.mvSyncWithLyricsAndProgress) }
+    }
+
+    @Published var mvAutoFollowNextTrack: Bool {
+        didSet {
+            RunLog.setting("切歌自动跟随播放下一首 MV", oldValue, mvAutoFollowNextTrack)
+            UserDefaults.standard.set(mvAutoFollowNextTrack, forKey: Keys.mvAutoFollowNextTrack)
+        }
+    }
+
+    @Published var autoPlayOnLaunchEnabled: Bool {
+        didSet {
+            RunLog.setting("打开应用自动继续播放", oldValue, autoPlayOnLaunchEnabled)
+            UserDefaults.standard.set(autoPlayOnLaunchEnabled, forKey: Keys.autoPlayOnLaunchEnabled)
+        }
+    }
+
     @Published var shakeToRotate: Bool {
         didSet { RunLog.setting("摇一摇切换横竖屏", oldValue, shakeToRotate); UserDefaults.standard.set(shakeToRotate, forKey: Keys.shakeToRotate) }
     }
@@ -729,6 +879,13 @@ final class SettingsManager: ObservableObject {
     }
 
     /// Home 「专属精选推荐」 compact small-square mode (displayed as a horizontal row).
+    @Published var listeningStatsEnabled: Bool {
+        didSet {
+            RunLog.setting("听歌时长统计", oldValue, listeningStatsEnabled)
+            UserDefaults.standard.set(listeningStatsEnabled, forKey: Keys.listeningStatsEnabled)
+        }
+    }
+
     @Published var compactFeaturedCards: Bool {
         didSet {
             RunLog.setting("专属精选推荐小方块模式", oldValue, compactFeaturedCards)
@@ -801,6 +958,94 @@ final class SettingsManager: ObservableObject {
             )
         }
     }
+    @Published var enhancedFeaturesEnabled: Bool {
+        didSet {
+            RunLog.setting("增强版功能模式", oldValue, enhancedFeaturesEnabled)
+            UserDefaults.standard.set(enhancedFeaturesEnabled, forKey: Keys.enhancedFeaturesEnabled)
+            AudioStudioManager.shared.broadcast()
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
+        }
+    }
+
+    @Published var lowPowerMode: Bool {
+        didSet {
+            UserDefaults.standard.set(lowPowerMode, forKey: Keys.lowPowerMode)
+            AudioStudioManager.shared.broadcast()
+            #if os(iOS)
+            if #available(iOS 26.0, *) {
+                NowPlayingManager.shared.applyLockScreenArtworkPreference()
+            }
+            #endif
+            NowPlayingManager.shared.reassertRemoteCommands()
+        }
+    }
+
+    @Published var highResCoverDisplayEnabled: Bool {
+        didSet { UserDefaults.standard.set(highResCoverDisplayEnabled, forKey: Keys.highResCoverDisplayEnabled) }
+    }
+
+    @Published var homeSnapshotCacheEnabled: Bool {
+        didSet { UserDefaults.standard.set(homeSnapshotCacheEnabled, forKey: Keys.homeSnapshotCacheEnabled) }
+    }
+
+    @Published var unifiedPlaybackControlsEnabled: Bool {
+        didSet {
+            RunLog.setting("新版快捷歌单与统一播放模式按钮", oldValue, unifiedPlaybackControlsEnabled)
+            UserDefaults.standard.set(unifiedPlaybackControlsEnabled, forKey: Keys.unifiedPlaybackControlsEnabled)
+        }
+    }
+
+    @Published var lockScreenLiveActivityControlsEnabled: Bool {
+        didSet {
+            RunLog.setting("锁屏额外底部实时活动卡片", oldValue, lockScreenLiveActivityControlsEnabled)
+            UserDefaults.standard.set(lockScreenLiveActivityControlsEnabled, forKey: Keys.lockScreenLiveActivityControlsEnabled)
+        }
+    }
+
+    @Published var lockScreenLeftActionStyle: LockScreenLeftActionStyle {
+        didSet {
+            RunLog.setting("锁屏透明播控栏左侧按钮", oldValue.rawValue, lockScreenLeftActionStyle.rawValue)
+            UserDefaults.standard.set(lockScreenLeftActionStyle.rawValue, forKey: Keys.lockScreenLeftActionStyle)
+            NowPlayingManager.shared.reassertRemoteCommands()
+        }
+    }
+
+    /// Re-reads preferences from defaults after a local backup import without
+    /// requiring a relaunch. Only reloads values that other subsystems read live.
+    func reloadFromDefaults(_ defaults: UserDefaults = .standard) {
+        if let v = defaults.string(forKey: Keys.wifiQuality).flatMap(PlaybackQualityLevel.init) {
+            wifiPlaybackQuality = v
+        }
+        if let v = defaults.string(forKey: Keys.cellularQuality).flatMap(PlaybackQualityLevel.init) {
+            cellularPlaybackQuality = v
+        }
+        if let v = defaults.object(forKey: Keys.preferSpatialAudio) as? Bool { preferSpatialAudio = v }
+        if let v = defaults.object(forKey: Keys.unifiedPlaybackControlsEnabled) as? Bool { unifiedPlaybackControlsEnabled = v }
+        if let v = defaults.object(forKey: Keys.lockScreenLiveActivityControlsEnabled) as? Bool { lockScreenLiveActivityControlsEnabled = v }
+        if let v = defaults.string(forKey: Keys.lockScreenLeftActionStyle).flatMap(LockScreenLeftActionStyle.init) { lockScreenLeftActionStyle = v }
+        if let v = defaults.string(forKey: Keys.sourceMode).flatMap(PlaybackSourceMode.init) { playbackSourceMode = v }
+        if let v = defaults.string(forKey: Keys.appearance).flatMap(AppAppearance.init) { appearance = v }
+        if let v = defaults.object(forKey: Keys.annotation) as? String.self, let parsed = LyricsAnnotation(rawValue: v) { lyricsAnnotation = parsed }
+        if let v = defaults.object(forKey: Keys.enhancedFeaturesEnabled) as? Bool { enhancedFeaturesEnabled = v }
+        if let v = defaults.object(forKey: Keys.mvFeatureEnabled) as? Bool { mvFeatureEnabled = v }
+        if let v = defaults.object(forKey: Keys.autoPlayOnLaunchEnabled) as? Bool { autoPlayOnLaunchEnabled = v }
+        if let v = defaults.object(forKey: Keys.automix) as? Bool { automixEnabled = v }
+        if let v = defaults.object(forKey: Keys.mainWindowAmbientBackground) as? Bool { showMainWindowAmbientBackground = v }
+        if let v = defaults.object(forKey: Keys.mainWindowAmbientBackgroundIntensity) as? Double {
+            mainWindowAmbientBackgroundIntensity = v
+        }
+        if let v = defaults.object(forKey: Keys.mergedCollectionEnabled) as? Bool { mergedCollectionEnabled = v }
+        if let v = defaults.object(forKey: Keys.aggregateRoamingEnabled) as? Bool { aggregateRoamingEnabled = v }
+        if let v = defaults.object(forKey: Keys.lowPowerMode) as? Bool { lowPowerMode = v }
+        if let v = defaults.object(forKey: Keys.homeSnapshotCacheEnabled) as? Bool { homeSnapshotCacheEnabled = v }
+        if let v = defaults.object(forKey: PlaybackEnhancements.networkQuality) as? Bool { splitPlaybackQuality = v }
+    }
+
     private init() {
         let defaults = UserDefaults.standard
         let storedQuality = defaults.string(forKey: Keys.quality).flatMap(AudioQuality.init) ?? .exhigh
@@ -872,6 +1117,23 @@ final class SettingsManager: ObservableObject {
         motionCoverDataSaverEnabled = defaults.bool(forKey: Keys.motionCoverDataSaver)
         shakeToRotate = defaults.bool(forKey: Keys.shakeToRotate)
         #endif
+        preferHighestQualityOverSpeed = defaults.object(forKey: Keys.preferHighestQualityOverSpeed) as? Bool ?? true
+        unifiedPlaybackControlsEnabled = defaults.object(forKey: Keys.unifiedPlaybackControlsEnabled) as? Bool ?? true
+        lockScreenLiveActivityControlsEnabled = defaults.object(forKey: Keys.lockScreenLiveActivityControlsEnabled) as? Bool ?? false
+        lockScreenLeftActionStyle = defaults.string(forKey: Keys.lockScreenLeftActionStyle)
+            .flatMap(LockScreenLeftActionStyle.init) ?? .likeAndModeMenu
+        mvFeatureEnabled = defaults.object(forKey: Keys.mvFeatureEnabled) as? Bool ?? false
+        mvAsDynamicBackgroundEnabled = defaults.object(forKey: Keys.mvAsDynamicBackgroundEnabled) as? Bool ?? false
+        mvPreferredQuality = defaults.string(forKey: Keys.mvPreferredQuality).flatMap(MVPreferredQuality.init) ?? .p1080
+        mvPresentationStyle = defaults.string(forKey: Keys.mvPresentationStyle).flatMap(MVPresentationStyle.init) ?? .embedded
+        mvAudioSourceMode = defaults.string(forKey: Keys.mvAudioSourceMode).flatMap(MVAudioSourceMode.init) ?? .followTrackAudio
+        mvSyncWithLyricsAndProgress = defaults.object(forKey: Keys.mvSyncWithLyricsAndProgress) as? Bool ?? true
+        mvAutoFollowNextTrack = defaults.object(forKey: Keys.mvAutoFollowNextTrack) as? Bool ?? false
+        autoPlayOnLaunchEnabled = defaults.object(forKey: Keys.autoPlayOnLaunchEnabled) as? Bool ?? false
+        enhancedFeaturesEnabled = defaults.object(forKey: Keys.enhancedFeaturesEnabled) as? Bool ?? true
+        lowPowerMode = defaults.object(forKey: Keys.lowPowerMode) as? Bool ?? false
+        highResCoverDisplayEnabled = defaults.object(forKey: Keys.highResCoverDisplayEnabled) as? Bool ?? true
+        homeSnapshotCacheEnabled = defaults.object(forKey: Keys.homeSnapshotCacheEnabled) as? Bool ?? true
         desktopLyricsCentered = defaults.object(forKey: Keys.desktopLyricsCentered) as? Bool ?? false
         desktopLyricsLocked = defaults.object(forKey: Keys.desktopLyricsLocked) as? Bool ?? false
         #if os(macOS)
@@ -887,8 +1149,15 @@ final class SettingsManager: ObservableObject {
             Self.mainWindowAmbientBackgroundIntensityRange.upperBound
         )
         if let rawActionItems = defaults.stringArray(forKey: Keys.playerActionBarItems) {
-            playerActionBarItems = PlayerActionBarItem.decoded(from: rawActionItems)
+            var decoded = PlayerActionBarItem.decoded(from: rawActionItems)
+            if !defaults.bool(forKey: Keys.mvActionBarMigratedV1) {
+                if !decoded.contains(.mv) { decoded.append(.mv) }
+                defaults.set(true, forKey: Keys.mvActionBarMigratedV1)
+                defaults.set(decoded.map(\.rawValue), forKey: Keys.playerActionBarItems)
+            }
+            playerActionBarItems = decoded
         } else {
+            defaults.set(true, forKey: Keys.mvActionBarMigratedV1)
             playerActionBarItems = PlayerActionBarItem.defaultItems
         }
         aggregateRoamingEnabled = defaults.object(forKey: Keys.aggregateRoamingEnabled) as? Bool ?? true
@@ -907,6 +1176,7 @@ final class SettingsManager: ObservableObject {
             aggregateRoamingWeights = [:]
         }
         aggregateRoamingTasteBoostEnabled = defaults.object(forKey: Keys.aggregateRoamingTasteBoostEnabled) as? Bool ?? true
+        listeningStatsEnabled = defaults.object(forKey: Keys.listeningStatsEnabled) as? Bool ?? true
         compactFeaturedCards = defaults.object(forKey: Keys.compactFeaturedCards) as? Bool ?? false
         featuredCardOrder = defaults.stringArray(forKey: Keys.featuredCardOrder) ?? []
         mergedCollectionEnabled = defaults.object(forKey: Keys.mergedCollectionEnabled) as? Bool ?? true
@@ -926,12 +1196,13 @@ enum PlayerActionBarItem: String, CaseIterable, Identifiable, Codable, Sendable 
     case playbackSpeed
     case abLoop
     case addToPlaylist
+    case mv
 
     var id: String { rawValue }
 
-    /// Default toolbar: the original three buttons plus the Studio EQ entry.
+    /// Default toolbar: the original buttons plus the Studio EQ entry and MV.
     static let defaultItems: [PlayerActionBarItem] = [
-        .comments, .queue, .lyrics, .audioStudio,
+        .comments, .queue, .lyrics, .audioStudio, .mv,
     ]
 
     var title: String {
@@ -943,6 +1214,7 @@ enum PlayerActionBarItem: String, CaseIterable, Identifiable, Codable, Sendable 
         case .playbackSpeed: return "倍速调节"
         case .abLoop: return "A-B 片段循环"
         case .addToPlaylist: return "收藏到歌单"
+        case .mv: return "播放 MV"
         }
     }
 
@@ -955,6 +1227,7 @@ enum PlayerActionBarItem: String, CaseIterable, Identifiable, Codable, Sendable 
         case .playbackSpeed: return "快捷切换 0.75x – 1.5x 变速不变调"
         case .abLoop: return "点选 A/B 两点自动复读练唱或扒谱"
         case .addToPlaylist: return "快速将当前歌曲收入个人歌单"
+        case .mv: return "点按直接开启全屏 MV，长按一键切换模式与原声音轨"
         }
     }
 
@@ -967,6 +1240,7 @@ enum PlayerActionBarItem: String, CaseIterable, Identifiable, Codable, Sendable 
         case .playbackSpeed: return "gauge.with.dots.needle.67percent"
         case .abLoop: return "repeat.1.circle"
         case .addToPlaylist: return "text.badge.plus"
+        case .mv: return "play.tv"
         }
     }
 

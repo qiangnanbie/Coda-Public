@@ -907,7 +907,11 @@ public struct IOSMainWindow: View {
             }
             .loginSheet(isPresented: $showLogin)
             .modifier(FirstLaunchOnboarding())
+            .modifier(MusicVideoPresentationHost())
             .modifier(PlayerChromeTopOverlay(toasts: toasts))
+            .modifier(CrashReportPromptModifier())
+            .modifier(ListenTogetherHostModifier())
+            .background(CustomBackgroundWindowHost(isPhoneLandscape: isPhoneLandscape))
             .animation(.spring(duration: 0.3), value: toasts.current)
     }
 
@@ -1054,6 +1058,9 @@ public struct IOSMainWindow: View {
                         .ignoresSafeArea()
                     }
                 }
+                .overlay(alignment: .bottom) {
+                    CustomBackgroundFloatingAdjustPanel()
+                }
         }
     }
 
@@ -1078,15 +1085,18 @@ public struct IOSMainWindow: View {
 
     @ViewBuilder
     private var tabInterface: some View {
-        #if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            iOS26TabInterface
-        } else {
+        Group {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                iOS26TabInterface
+            } else {
+                customTabInterface
+            }
+            #else
             customTabInterface
+            #endif
         }
-        #else
-        customTabInterface
-        #endif
+        .scrollContentBackground(CustomBackgroundStore.shared.isActive && !isPhoneLandscape ? .hidden : .automatic)
     }
 
     #if compiler(>=6.2)
@@ -1393,6 +1403,7 @@ public struct IOSMainWindow: View {
             content()
                 .appDestinations()
         }
+        .modifier(CustomBackgroundNavBarModifier())
         // The title bar goes too; `landscapeBackButton` stands in for its back button.
         .environment(\.phoneLandscapeChrome, isPhoneLandscape)
     }

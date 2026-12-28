@@ -4,6 +4,7 @@ import SwiftUI
 struct DownloadSourceRequest: Identifiable {
     let id = UUID()
     let track: Track
+    var startsWithQuickQuality = false
 }
 
 /// The sheet a single-song download opens: cached copies (if any), official
@@ -356,6 +357,32 @@ struct CustomSourceSections: View {
         }
         .buttonStyle(.plain)
         .disabled(found == nil)
+    }
+
+    static func detail(_ result: DownloadCandidateResult?, requested: AudioQuality) -> String {
+        switch result {
+        case nil:
+            return String(localized: "未查询 · 点按查询")
+        case .failed(let reason):
+            return reason
+        case .found(let found):
+            var parts = [AudioQualityOption.unifiedTitle(quality: found.quality, bitrate: found.bitrate, estimated: true)]
+            if let format = found.format { parts.append(format.rawValue.uppercased()) }
+            if let size = found.byteCount { parts.append(ByteCountFormatter.string(fromByteCount: size, countStyle: .file)) }
+            if HostFeature.customLatency.enabled(), found.elapsed > 0 { parts.append(String(format: String(localized: "%.1f 秒"), found.elapsed)) }
+            if found.isEncrypted { parts.append(String(localized: "加密流")) }
+            // A tier below the one asked for is told apart in red, below.
+            if AudioQualityOption.isBelow(found.quality, requested) { parts.removeFirst() }
+            return parts.joined(separator: " · ")
+        }
+    }
+
+    /// The red line for a file below the tier the source names.
+    static func warning(_ result: DownloadCandidateResult?, requested: AudioQuality) -> String? {
+        guard case .found(let found)? = result, AudioQualityOption.isBelow(found.quality, requested) else { return nil }
+        return AudioQualityOption(quality: requested, title: "")
+            .served(found.quality, title: AudioQualityOption.unifiedTitle(quality: found.quality, bitrate: found.bitrate, estimated: true))
+            .warning
     }
 }
 

@@ -26,6 +26,10 @@ struct AdaptiveCapsulePlayerBar: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @EnvironmentObject private var settings: SettingsManager
+    @State private var showPlaylistSwitcher = false
+    @State private var showModePicker = false
+    @State private var modeBounceTrigger = 0
+    @State private var playlistBounceTrigger = 0
     #if os(iOS)
     @State private var favoriteSheetTrack: Track?
     #endif
@@ -99,19 +103,46 @@ struct AdaptiveCapsulePlayerBar: View {
     private func leftTransportCluster(showsOrderAndRepeat: Bool) -> some View {
         HStack(spacing: 2) {
             if showsOrderAndRepeat {
-                AppleMusicPillIconButton(
-                    icon: player.isFMMode ? "trash" : "shuffle",
-                    label: player.isFMMode ? "不喜欢" : "随机播放",
-                    size: 13.5,
-                    active: !player.isFMMode && orderActive,
-                    disabled: !player.hasCurrentTrack
-                ) {
-                    if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+                if settings.unifiedPlaybackControlsEnabled {
+                    PlayerTapLongPressIconButton(
+                        icon: "music.note.list",
+                        label: "切换歌单",
+                        size: 13.5,
+                        width: 30,
+                        height: 36,
+                        tint: .primary,
+                        active: player.pendingPlaylistSwitch != nil,
+                        showsDot: player.pendingPlaylistSwitch != nil,
+                        bounceTrigger: playlistBounceTrigger,
+                        onTap: {
+                            playlistBounceTrigger &+= 1
+                            player.cycleQuickPlaylist()
+                        },
+                        onLongPress: {
+                            playlistBounceTrigger &+= 1
+                            showPlaylistSwitcher = true
+                        }
+                    )
+                    .popover(isPresented: $showPlaylistSwitcher) {
+                        QuickPlaylistSwitcherSheet()
+                            .environmentObject(player)
+                            .environmentObject(account)
+                    }
+                } else {
+                    AppleMusicPillIconButton(
+                        icon: player.isFMMode ? "trash" : "shuffle",
+                        label: player.isFMMode ? "不喜欢" : "随机播放",
+                        size: 13.5,
+                        active: !player.isFMMode && orderActive,
+                        disabled: !player.hasCurrentTrack
+                    ) {
+                        if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+                    }
                 }
             }
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 17,
                                   width: 32, tint: .primary, height: 36,
-                                  disabled: !player.hasCurrentTrack || player.isFMMode,
+                                  disabled: !player.canGoPrevious,
                                   action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 21, width: 34, tint: .primary, height: 36,
@@ -124,14 +155,40 @@ struct AdaptiveCapsulePlayerBar: View {
                                   disabled: !player.hasCurrentTrack,
                                   action: player.next)
             if showsOrderAndRepeat {
-                AppleMusicPillIconButton(
-                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
-                    label: "循环模式",
-                    size: 13.5,
-                    active: player.repeatMode != .off,
-                    disabled: !player.hasCurrentTrack || player.isFMMode
-                ) {
-                    player.cycleRepeatMode()
+                if settings.unifiedPlaybackControlsEnabled {
+                    PlayerTapLongPressIconButton(
+                        icon: player.playbackMode.symbolName,
+                        label: "播放模式：\(player.playbackMode.displayName)",
+                        size: 13.5,
+                        width: 30,
+                        height: 36,
+                        tint: .primary,
+                        active: player.playbackMode.isHighlighted,
+                        showsDot: false,
+                        bounceTrigger: modeBounceTrigger,
+                        onTap: {
+                            modeBounceTrigger &+= 1
+                            player.cyclePlaybackModeForExternalControl()
+                        },
+                        onLongPress: {
+                            modeBounceTrigger &+= 1
+                            showModePicker = true
+                        }
+                    )
+                    .popover(isPresented: $showModePicker) {
+                        PlaybackModePickerSheet()
+                            .environmentObject(player)
+                    }
+                } else {
+                    AppleMusicPillIconButton(
+                        icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                        label: "循环模式",
+                        size: 13.5,
+                        active: player.repeatMode != .off,
+                        disabled: !player.hasCurrentTrack || player.isFMMode
+                    ) {
+                        player.cycleClassicRepeatMode()
+                    }
                 }
             }
         }
@@ -1114,23 +1171,109 @@ struct IPadDockedPlayerBar: View {
 
 #endif
 
+/// Pure icon transport button supporting both quick tap-to-cycle and long-press-to-open-menu
+/// while preserving native Coda press scaling, symbol replace transition, bounce, and haptics.
+struct PlayerTapLongPressIconButton: View {
+    let icon: String
+    let label: String
+    var accessibilityValue: String = ""
+    var size: CGFloat = 17
+    let width: CGFloat
+    var height: CGFloat = 64
+    var tint: Color = PlayerControlAppearance.tint
+    var active = false
+    var showsDot = false
+    var disabled = false
+    var bounceTrigger = 0
+    let onTap: () -> Void
+    let onLongPress: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var didLongPress = false
+
+    var body: some View {
+        Button {
+            if didLongPress {
+                didLongPress = false
+                return
+            }
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            onTap()
+        } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: icon)
+                    .font(.system(size: size, weight: .semibold))
+                    .modifier(PlayerSymbolTransition(symbol: icon))
+                    .modifier(PlayerSymbolBounce(trigger: bounceTrigger))
+                if showsDot {
+                    Circle()
+                        .fill(Theme.accent)
+                        .frame(width: 6, height: 6)
+                        .offset(x: 4, y: -2)
+                }
+            }
+            .foregroundStyle(tint)
+            .frame(width: width, height: height)
+            .background {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(tint.opacity(active ? 0.14 : 0))
+                    .frame(width: min(width, size + 16), height: min(height, size + 12))
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlayerTransportButtonStyle(diameter: min(width, height, size + 16), tint: tint))
+        .simultaneousGesture(
+            LongPressGesture(minimumDuration: 0.35)
+                .onEnded { _ in
+                    guard !disabled else { return }
+                    didLongPress = true
+                    #if os(iOS)
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    #endif
+                    onLongPress()
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(350))
+                        didLongPress = false
+                    }
+                }
+        )
+        #if os(macOS)
+        .contextMenu {
+            Button(action: onLongPress) {
+                Label("展开选择菜单", systemImage: icon)
+            }
+        }
+        #endif
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: active)
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(accessibilityValue)
+        .accessibilityHint("轻点直接切换，长按打开选择菜单")
+    }
+}
+
 /// One transport row for iPhone and iPad, in either orientation.
+/// Controlled by `settings.unifiedPlaybackControlsEnabled`:
+/// - ON: Icon-only left quick playlist switcher + icon-only right 5-mode button (tap cycles, long-press opens menu).
+/// - OFF: Classic left shuffle + right 3-state repeat icon buttons.
 struct PlayerTransportControls: View {
     @EnvironmentObject private var player: PlayerService
+    @EnvironmentObject private var account: AccountStore
+    @EnvironmentObject private var settings: SettingsManager
     let width: CGFloat
     var height: CGFloat = 64
     /// The split player lets glyphs grow with its cover.
     var maxGlyphScale: CGFloat = 1
 
-    private var glyphScale: CGFloat { min(maxGlyphScale, width / 280) }
+    @State private var showPlaylistSwitcher = false
+    @State private var showModePicker = false
+    @State private var playlistBounceTrigger = 0
+    @State private var modeBounceTrigger = 0
 
-    private var orderIcon: String {
-        #if os(macOS)
-        player.queueOrder.symbolName
-        #else
-        "shuffle"
-        #endif
-    }
+    private var glyphScale: CGFloat { min(maxGlyphScale, width / 280) }
 
     private var orderActive: Bool {
         #if os(macOS)
@@ -1140,28 +1283,56 @@ struct PlayerTransportControls: View {
         #endif
     }
 
-    private func cycleOrder() {
-        #if os(macOS)
-        player.cycleQueueOrder()
-        #else
-        player.toggleShuffle()
-        #endif
-    }
-
     var body: some View {
         let playPauseDiameter = min(width / 5, height, 40 * glyphScale + 16)
         HStack(spacing: 0) {
-            PlayerTransportButton(
-                icon: player.isFMMode ? "trash" : orderIcon,
-                label: player.isFMMode ? "不喜欢" : "随机播放",
-                size: 17 * glyphScale, width: width / 5, height: height,
-                active: !player.isFMMode && orderActive
-            ) {
-                if player.isFMMode { player.fmTrash() } else { cycleOrder() }
+            if settings.unifiedPlaybackControlsEnabled {
+                PlayerTapLongPressIconButton(
+                    icon: "music.note.list",
+                    label: "切换歌单",
+                    accessibilityValue: player.activePlaylist?.title ?? "当前播放列表",
+                    size: 17 * glyphScale,
+                    width: width / 5,
+                    height: height,
+                    active: player.pendingPlaylistSwitch != nil,
+                    showsDot: player.pendingPlaylistSwitch != nil,
+                    bounceTrigger: playlistBounceTrigger,
+                    onTap: {
+                        playlistBounceTrigger &+= 1
+                        player.cycleQuickPlaylist()
+                    },
+                    onLongPress: {
+                        playlistBounceTrigger &+= 1
+                        showPlaylistSwitcher = true
+                    }
+                )
+                #if os(macOS)
+                .popover(isPresented: $showPlaylistSwitcher) {
+                    QuickPlaylistSwitcherSheet()
+                        .environmentObject(player)
+                        .environmentObject(account)
+                }
+                #else
+                .sheet(isPresented: $showPlaylistSwitcher) {
+                    QuickPlaylistSwitcherSheet()
+                        .environmentObject(player)
+                        .environmentObject(account)
+                }
+                #endif
+            } else {
+                PlayerTransportButton(
+                    icon: player.isFMMode ? "trash" : "shuffle",
+                    label: player.isFMMode ? "不喜欢" : "随机播放",
+                    size: 17 * glyphScale, width: width / 5, height: height,
+                    active: !player.isFMMode && orderActive
+                ) {
+                    if player.isFMMode { player.fmTrash() } else { player.toggleShuffle() }
+                }
             }
+
             PlayerTransportButton(icon: "backward.fill", label: "上一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, pressDiameter: playPauseDiameter,
-                                  disabled: player.isFMMode, action: player.previous)
+                                  disabled: !player.canGoPrevious, action: player.previous)
             PlayerPlayPauseButton(isPlaying: player.isPlaying, isLoading: player.showsPlaybackLoading,
                                   size: 40 * glyphScale, width: width / 5, height: height,
                                   action: player.togglePlayPause)
@@ -1169,10 +1340,49 @@ struct PlayerTransportControls: View {
             PlayerTransportButton(icon: "forward.fill", label: "下一首", size: 28 * glyphScale,
                                   width: width / 5, height: height, pressDiameter: playPauseDiameter,
                                   action: player.next)
-            PlayerTransportButton(icon: player.repeatMode == .one ? "repeat.1" : "repeat",
-                                  label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
-                                  active: player.repeatMode != .off, disabled: player.isFMMode,
-                                  action: player.cycleRepeatMode)
+
+            if settings.unifiedPlaybackControlsEnabled {
+                PlayerTapLongPressIconButton(
+                    icon: player.playbackMode.symbolName,
+                    label: "播放模式",
+                    accessibilityValue: player.playbackMode.displayName,
+                    size: 17 * glyphScale,
+                    width: width / 5,
+                    height: height,
+                    active: player.playbackMode.isHighlighted,
+                    showsDot: false,
+                    bounceTrigger: modeBounceTrigger,
+                    onTap: {
+                        modeBounceTrigger &+= 1
+                        player.cyclePlaybackModeForExternalControl()
+                    },
+                    onLongPress: {
+                        modeBounceTrigger &+= 1
+                        showModePicker = true
+                    }
+                )
+                #if os(macOS)
+                .popover(isPresented: $showModePicker) {
+                    PlaybackModePickerSheet()
+                        .environmentObject(player)
+                }
+                #else
+                .sheet(isPresented: $showModePicker) {
+                    PlaybackModePickerSheet()
+                        .environmentObject(player)
+                }
+                #endif
+            } else {
+                PlayerTransportButton(
+                    icon: player.repeatMode == .one ? "repeat.1" : "repeat",
+                    label: "循环模式", size: 17 * glyphScale, width: width / 5, height: height,
+                    active: player.repeatMode != .off, disabled: player.isFMMode,
+                    action: player.cycleClassicRepeatMode
+                )
+            }
+        }
+        .onChange(of: player.playbackMode) { _ in
+            modeBounceTrigger &+= 1
         }
     }
 }

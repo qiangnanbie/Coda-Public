@@ -50,6 +50,12 @@ struct PlayContext: Codable, Hashable {
         .init(kind: .artist, id: id, name: name)
     }
 
+    static let mergedFavoritesID = -9_900_001
+
+    static var mergedFavorites: PlayContext {
+        .init(kind: .playlist, id: mergedFavoritesID, name: String(localized: "全平台收藏歌单"))
+    }
+
     static var daily: PlayContext { .init(kind: .daily, id: 0, name: String(localized: "每日推荐")) }
     static var cloud: PlayContext { .init(kind: .cloud, id: 0, name: String(localized: "音乐云盘")) }
     static var recents: PlayContext { .init(kind: .recents, id: 0, name: String(localized: "最近播放")) }
@@ -139,7 +145,20 @@ final class PlayerService: ObservableObject {
     @Published private(set) var currentIndex = -1
     @Published private(set) var currentTrack: Track? {
         didSet {
+            if currentTrack?.id != oldValue?.id || currentTrack?.provider != oldValue?.provider {
+                interruptRebuffering()
+                rebufferHistory = RebufferHistory()
+            }
             guard currentTrack?.id != oldValue?.id else { return }
+            // Universal single choke point for ALL track switches (manual skip, AutoMix/Gapless
+            // handoff, queue end, CarPlay, Lock Screen, mini-player): synchronously mute & unload
+            // any previous song's MV so dual audio is 100% impossible!
+            if let mv = externalMVTransport {
+                externalMVTransport = nil
+                isUsingExternalMVAudio = false
+                mv.stopAndMuteImmediately()
+            }
+            NowPlayingMVController.shared.handlePlayerTrackDidChange(to: currentTrack)
             lyricsTimingSteps = currentTrack.map {
                 UserDefaults.standard.integer(forKey: "lyrics.timing.\($0.id)")
             } ?? 0
@@ -183,6 +202,7 @@ final class PlayerService: ObservableObject {
     @Published private(set) var isPlaying = false {
         didSet {
             if oldValue != isPlaying {
+                interruptRebuffering()
                 PlaybackDiagnostics.note("isPlaying \(isPlaying) engine=\(engine.state) at=\(Int(progress)) "
                     + "app=\(Self.appStateName)")
                 // An idle clock ticks slowly; playing must not wait for its next tick.
@@ -249,8 +269,43 @@ final class PlayerService: ObservableObject {
         get { clock.progress }
         set { clock.progress = newValue }
     }
+    @Published private(set) var playbackMode: PlaybackMode = .listLoop
+
+    @Published private(set) var activePlaylist: ActivePlaylistDescriptor? {
+        didSet {
+            if let activePlaylist, let data = try? JSONEncoder().encode(activePlaylist) {
+                UserDefaults.standard.set(data, forKey: "player.activePlaylist")
+            } else if activePlaylist == nil {
+                UserDefaults.standard.removeObject(forKey: "player.activePlaylist")
+            }
+        }
+    }
+
+    @Published private(set) var pendingPlaylistSwitch: PendingPlaylistSwitch?
+    @Published var playlistSwitcherPresentationToken = UUID()
+    @Published var playbackModeSheetPresentationToken = UUID()
+
+    private var isSyncingPlaybackMode = false
+    private var suppressAutoActivePlaylistUpdate = false
+
+    func requestOpenPlaylistSwitcher() {
+        playlistSwitcherPresentationToken = UUID()
+    }
+
+    func requestOpenPlaybackModeSheet() {
+        playbackModeSheetPresentationToken = UUID()
+    }
+
+    var canGoPrevious: Bool {
+        guard hasCurrentTrack else { return false }
+        if isFMMode { return !activeQueue.isEmpty && currentIndex > 0 }
+        return !activeQueue.isEmpty && (currentIndex > 0 || playbackMode == .listLoop || playbackMode.usesShuffledOrder || hasCurrentTrack)
+    }
+
     @Published var repeatMode: RepeatMode = .off {
-        didSet { UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat") }
+        didSet {
+            UserDefaults.standard.set(repeatMode.rawValue, forKey: "player.repeat")
+        }
     }
 
     @Published private(set) var shuffleEnabled = false {
@@ -262,8 +317,11 @@ final class PlayerService: ObservableObject {
     func cycleQueueOrder() { toggleShuffle() }
 
     func setQueueOrder(_ order: QueueOrder) {
-        guard (order == .shuffled) != shuffleEnabled else { return }
-        toggleShuffle()
+        if order == .shuffled {
+            setPlaybackMode(.shuffle, triggeredByUser: true)
+        } else if playbackMode.usesShuffledOrder {
+            setPlaybackMode(.listLoop, triggeredByUser: true)
+        }
     }
     private var volumePersistTask: Task<Void, Never>?
     private var hasPendingVolumePersist = false
@@ -307,6 +365,11 @@ final class PlayerService: ObservableObject {
         hasPendingVolumePersist = false
         UserDefaults.standard.set(volumeState.level, forKey: "player.volume")
     }
+
+    @Published private(set) var isUsingExternalMVAudio = false
+    private weak var externalMVTransport: (any ExternalMVPlaybackTransport)?
+    private var hasTriggeredLaunchAutoPlay = false
+    private var launchAutoPlayTask: Task<Void, Never>?
 
     @Published private(set) var isFMMode = false
     /// The QQ listening mode FM is playing; nil is the regular FM feed.
@@ -379,10 +442,25 @@ final class PlayerService: ObservableObject {
     /// Live playback position straight from the player, for smooth per-frame
     /// karaoke highlighting (the published `progress` is intentionally coarse).
     var livePlaybackTime: TimeInterval {
+        if let mv = externalMVTransport, let current = mv.currentPlaybackTime, current.isFinite {
+            return current
+        }
         if let pendingSeek, engine.itemID == pendingSeek.itemID { return pendingSeek.target }
         return engine.currentPlaybackTime ?? progress
     }
-    private var pendingSeek: (target: TimeInterval, itemID: UUID)?
+    /// The rate at which the system should extrapolate its clock between
+    /// notifications. The user's play intent can be true during a stalled load.
+    var nowPlayingRate: Double {
+        guard isPlaying else { return 0 }
+        if let mv = externalMVTransport {
+            return mv.isWaitingForBuffer ? 0 : Double(mv.playbackRate)
+        }
+        guard pendingSeek == nil, !isBuffering, engine.state == .playing else { return 0 }
+        return Double(engine.rate) * Double(AudioStudioManager.shared.tuning.effectivePlaybackRate)
+    }
+
+    private var lastPlaybackClockAnchor: (time: TimeInterval, uptime: TimeInterval)?
+    private var pendingSeek: (target: TimeInterval, itemID: UUID, requestedAt: ContinuousClock.Instant)?
     private var seekCompletion: (@MainActor () -> Void)?
     private var clockSampling: Task<Void, Never>?
     private var lyricsResync: Task<Void, Never>?
@@ -485,8 +563,19 @@ final class PlayerService: ObservableObject {
             self?.engine.applyStudioConfiguration(config)
         }
         AudioStudioManager.shared.broadcast()
-        repeatMode = UserDefaults.standard.string(forKey: "player.repeat")
+        let legacyRepeat = UserDefaults.standard.string(forKey: "player.repeat")
             .flatMap(RepeatMode.init) ?? .off
+        if let savedMode = PlaybackMode.fromPersisted(UserDefaults.standard.string(forKey: "player.playbackMode")) {
+            playbackMode = savedMode
+        } else {
+            playbackMode = PlaybackMode(migratingRepeat: legacyRepeat, shuffled: false, isFM: false)
+        }
+        repeatMode = playbackMode.legacyRepeatMode
+        shuffleEnabled = playbackMode.usesShuffledOrder
+        if let data = UserDefaults.standard.data(forKey: "player.activePlaylist"),
+           let decoded = try? JSONDecoder().decode(ActivePlaylistDescriptor.self, from: data) {
+            activePlaylist = decoded
+        }
 
         #if os(iOS)
         // Only configure the category on launch without calling `setActive(true)` —
@@ -769,6 +858,10 @@ final class PlayerService: ObservableObject {
                 RunLog.error(.playback, "激活音频会话失败：\(error.localizedDescription)（当前类别=\(session.category.rawValue)）")
             }
         }
+        if SettingsManager.shared.lowPowerMode {
+            return "已同步《\(track.name)》到锁屏与车机（\(outputName)）；注意：当前处于轻量省电模式，锁屏全屏与动态封面会被暂停"
+        }
+        return "已恢复《\(track.name)》的锁屏封面、实时活动与车机同步（输出：\(outputName)）"
     }
 
     private func applyMixSetting() {
@@ -1059,6 +1152,10 @@ final class PlayerService: ObservableObject {
         self.source = source
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
+        if !suppressAutoActivePlaylistUpdate {
+            pendingPlaylistSwitch = nil
+            activePlaylist = Self.inferActivePlaylist(source: source, context: context, count: tracks.count)
+        }
         if shuffleEnabled {
             reshuffle(keeping: startTrack)
             currentIndex = 0
@@ -1067,6 +1164,349 @@ final class PlayerService: ObservableObject {
         }
         startPlaying(activeQueue[currentIndex])
         qishuiContinuation.reset()
+    }
+
+    // MARK: - Unified 7-Mode Control & Playlist Switching
+
+    func setPlaybackMode(_ mode: PlaybackMode, triggeredByUser: Bool = true) {
+        guard !isSyncingPlaybackMode else { return }
+        let previous = playbackMode
+        isSyncingPlaybackMode = true
+        defer { isSyncingPlaybackMode = false }
+
+        playbackMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "player.playbackMode")
+        repeatMode = mode.legacyRepeatMode
+        let wantsShuffle = mode.usesShuffledOrder
+        if shuffleEnabled != wantsShuffle {
+            shuffleEnabled = wantsShuffle
+        }
+
+        if triggeredByUser {
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+        }
+
+        RunLog.info(.playback, "播放模式切换：\(previous.displayName) → \(mode.displayName)")
+
+        if previous == .roaming && mode != .roaming {
+            AggregateRoamingService.shared.stopSession(keepQueue: true)
+            isFMMode = false
+        }
+
+        switch mode {
+        case .shuffle:
+            isFMMode = false
+            if let current = currentTrack {
+                shuffledQueue = PlaybackQueuePlan.reshuffledCycle(from: queue.isEmpty ? [current] : queue, keepingFirst: current)
+                if !queue.contains(where: { $0.id == current.id }) { queue = shuffledQueue }
+                currentIndex = 0
+            } else if !queue.isEmpty {
+                shuffledQueue = PlaybackQueuePlan.reshuffledCycle(from: queue)
+                currentIndex = 0
+            }
+
+        case .roaming:
+            let originPlaylist = activePlaylist
+            isFMMode = false
+            isRecommendationPlayback = true
+            MusicRoamingEngine.shared.activateSeamlessRoaming(
+                in: self,
+                originPlaylist: originPlaylist,
+                interruptCurrent: currentTrack == nil
+            )
+
+        case .sequential, .listLoop, .singleLoop:
+            isFMMode = false
+            if previous.usesShuffledOrder, let current = currentTrack {
+                if let idx = queue.firstIndex(where: { $0.id == current.id }) {
+                    currentIndex = idx
+                }
+            }
+        }
+
+        if triggeredByUser {
+            ToastCenter.shared.show("播放模式：\(mode.displayName)")
+        }
+        persistState()
+    }
+
+    func cyclePlaybackModeForExternalControl() {
+        setPlaybackMode(playbackMode.nextExternalCycle, triggeredByUser: true)
+    }
+
+    /// Classic 3-state repeat cycle when user reverts to legacy left/right buttons in Settings.
+    func cycleClassicRepeatMode() {
+        switch playbackMode {
+        case .sequential: setPlaybackMode(.listLoop, triggeredByUser: true)
+        case .listLoop: setPlaybackMode(.singleLoop, triggeredByUser: true)
+        case .singleLoop: setPlaybackMode(.sequential, triggeredByUser: true)
+        case .shuffle, .roaming: setPlaybackMode(.listLoop, triggeredByUser: true)
+        }
+    }
+
+    /// Single-tap quick playlist cycle: favorites -> cloud playlists -> local playlists -> recent -> roaming.
+    func cycleQuickPlaylist() {
+        enum Target {
+            case favorites
+            case cloud(PlaylistSummary)
+            case recent
+            case roaming
+            var id: String {
+                switch self {
+                case .favorites: return "builtin:favorites"
+                case .cloud(let p): return "playlist:\(p.id)"
+                case .recent: return "builtin:recent"
+                case .roaming: return "builtin:roaming"
+                }
+            }
+        }
+        var targets: [Target] = []
+        if !MergedCollectionStore.shared.tracks.isEmpty || AccountStore.shared.likedSongsPlaylist != nil || !AccountStore.shared.likedTrackIDs.isEmpty {
+            targets.append(.favorites)
+        }
+        for pl in AccountStore.shared.userPlaylists where AccountStore.shared.likedSongsPlaylist?.id != pl.id {
+            targets.append(.cloud(pl))
+        }
+        if !LocalPlaybackHistory.shared.tracks.isEmpty {
+            targets.append(.recent)
+        }
+        targets.append(.roaming)
+
+        guard targets.count > 1 else {
+            requestOpenPlaylistSwitcher()
+            return
+        }
+        let currentID = playbackMode == .roaming ? "builtin:roaming" : (activePlaylist?.id ?? "")
+        let nextIndex = targets.firstIndex(where: { $0.id == currentID }).map { ($0 + 1) % targets.count } ?? 0
+        let chosen = targets[nextIndex]
+
+        switch chosen {
+        case .favorites:
+            let merged = MergedCollectionStore.shared.tracks
+            if !merged.isEmpty {
+                switchPlaylist(
+                    descriptor: .mergedFavorites(count: merged.count),
+                    tracks: merged,
+                    source: .none,
+                    context: .mergedFavorites,
+                    timing: .immediate
+                )
+            } else if let liked = AccountStore.shared.likedSongsPlaylist {
+                Task { @MainActor in
+                    let ctx = PlayContext.playlist(id: liked.id, name: liked.name)
+                    if let res = try? await OfflineContextResolver.resolve(ctx, offline: !DownloadManager.shared.network.connected, online: {
+                        let resp = try await MusicLibrary.playlistDetail(id: liked.id)
+                        return (resp.playlist.tracks, .playlist(liked.id))
+                    }), !res.tracks.isEmpty {
+                        self.switchPlaylist(descriptor: .favorites(count: res.tracks.count), tracks: res.tracks, source: res.source, context: ctx, timing: .immediate)
+                    } else {
+                        self.requestOpenPlaylistSwitcher()
+                    }
+                }
+            } else {
+                let favs = LocalPlaybackHistory.shared.tracks.filter { AccountStore.shared.likedTrackIDs.contains($0.id) }
+                if !favs.isEmpty {
+                    switchPlaylist(descriptor: .favorites(count: favs.count), tracks: favs, source: .none, timing: .immediate)
+                } else {
+                    requestOpenPlaylistSwitcher()
+                }
+            }
+        case .cloud(let pl):
+            Task { @MainActor in
+                let ctx = PlayContext.playlist(id: pl.id, name: pl.name)
+                if let res = try? await OfflineContextResolver.resolve(ctx, offline: !DownloadManager.shared.network.connected, online: {
+                    let resp = try await MusicLibrary.playlistDetail(id: pl.id)
+                    return (resp.playlist.tracks, .playlist(pl.id))
+                }), !res.tracks.isEmpty {
+                    let desc = ActivePlaylistDescriptor(id: "playlist:\(pl.id)", kind: .userPlaylist, title: pl.name, trackCount: res.tracks.count, playlistNumericID: pl.id)
+                    self.switchPlaylist(descriptor: desc, tracks: res.tracks, source: res.source, context: ctx, timing: .immediate)
+                } else {
+                    ToastCenter.shared.show("「\(pl.name)」加载失败，长按可手动选择")
+                }
+            }
+        case .recent:
+            let tracks = LocalPlaybackHistory.shared.tracks
+            switchPlaylist(descriptor: .recent(count: tracks.count), tracks: tracks, source: .none, context: .recents, timing: .immediate)
+        case .roaming:
+            switchPlaylist(descriptor: .roaming, tracks: [], source: .daily, context: .fm, timing: .immediate, isRoamingTarget: true)
+        }
+    }
+
+    func applyExternalShuffle(_ enabled: Bool) {
+        if enabled {
+            setPlaybackMode(.shuffle, triggeredByUser: false)
+        } else if playbackMode.usesShuffledOrder {
+            setPlaybackMode(.listLoop, triggeredByUser: false)
+        }
+    }
+
+    func applyExternalRepeat(_ mode: RepeatMode) {
+        switch mode {
+        case .one: setPlaybackMode(.singleLoop, triggeredByUser: false)
+        case .all: setPlaybackMode(.listLoop, triggeredByUser: false)
+        case .off: setPlaybackMode(.sequential, triggeredByUser: false)
+        }
+    }
+
+    func switchPlaylist(
+        descriptor: ActivePlaylistDescriptor,
+        tracks: [Track],
+        source: PlaySource,
+        context: PlayContext? = nil,
+        timing: PlaylistSwitchTiming,
+        isRoamingTarget: Bool = false
+    ) {
+        if timing == .afterCurrentTrack, hasCurrentTrack {
+            pendingPlaylistSwitch = PendingPlaylistSwitch(
+                descriptor: descriptor,
+                tracks: tracks,
+                source: source,
+                context: context,
+                isRoamingTarget: isRoamingTarget
+            )
+            let songName = currentTrack?.name ?? "当前歌曲"
+            ToastCenter.shared.show("将在《\(songName)》播完后切换到「\(descriptor.title)」")
+            #if os(iOS)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            #endif
+            return
+        }
+
+        pendingPlaylistSwitch = nil
+        if isRoamingTarget {
+            activePlaylist = .roaming
+            setPlaybackMode(.roaming, triggeredByUser: true)
+            return
+        }
+        guard !tracks.isEmpty else {
+            ToastCenter.shared.show("「\(descriptor.title)」暂无可播放歌曲")
+            return
+        }
+        activePlaylist = ActivePlaylistDescriptor(
+            id: descriptor.id,
+            kind: descriptor.kind,
+            title: descriptor.title,
+            trackCount: tracks.count,
+            providerRaw: descriptor.providerRaw,
+            playlistNumericID: descriptor.playlistNumericID,
+            localPlaylistUUID: descriptor.localPlaylistUUID
+        )
+        if playbackMode == .roaming {
+            setPlaybackMode(.listLoop, triggeredByUser: false)
+        }
+        suppressAutoActivePlaylistUpdate = true
+        play(tracks: tracks, source: source, context: context, isRecommendation: descriptor.kind == .roaming)
+        suppressAutoActivePlaylistUpdate = false
+        #if os(iOS)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
+        ToastCenter.shared.show("已切换到「\(descriptor.title)」（\(tracks.count) 首）")
+    }
+
+    func cancelPendingPlaylistSwitch() {
+        pendingPlaylistSwitch = nil
+        ToastCenter.shared.show("已取消播完切换")
+    }
+
+    /// Replaces only upcoming tracks for seamless roaming without interrupting current playback.
+    func replaceUpcomingQueueForRoaming(keeping current: Track, upcoming: [Track]) {
+        upcoming.forEach { PlatformCatalogStore.shared.restore($0) }
+        var seen: Set<Int> = [current.id]
+        let filtered = upcoming.filter { seen.insert($0.id).inserted }
+        queue = [current] + filtered
+        if shuffleEnabled {
+            shuffledQueue = queue
+        }
+        currentIndex = 0
+        playNextList.removeAll()
+        isRecommendationPlayback = true
+        persistState()
+    }
+
+    func updateActivePlaylistForRoaming(_ descriptor: ActivePlaylistDescriptor) {
+        activePlaylist = descriptor
+    }
+
+    func startRoamingQueue(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        tracks.forEach { PlatformCatalogStore.shared.restore($0) }
+        isFMMode = false
+        isRecommendationPlayback = true
+        activePlaylist = .roaming
+        queue = tracks
+        shuffledQueue = []
+        playNextList.removeAll()
+        source = .daily
+        currentIndex = 0
+        startPlaying(tracks[0])
+        persistState()
+    }
+
+    func appendRoamingTracks(_ tracks: [Track]) {
+        guard !tracks.isEmpty else { return }
+        tracks.forEach { PlatformCatalogStore.shared.restore($0) }
+        let existing = Set(queue.map(\.id))
+        let fresh = tracks.filter { !existing.contains($0.id) }
+        guard !fresh.isEmpty else { return }
+        queue.append(contentsOf: fresh)
+        if shuffleEnabled {
+            shuffledQueue.append(contentsOf: fresh)
+        }
+    }
+
+    private static func inferActivePlaylist(source: PlaySource, context: PlayContext?, count: Int) -> ActivePlaylistDescriptor {
+        if let context {
+            switch context.kind {
+            case .playlist:
+                if context.id == PlayContext.mergedFavoritesID {
+                    return .mergedFavorites(count: count)
+                }
+                let isLiked = AccountStore.shared.likedSongsPlaylist?.id == context.id
+                return ActivePlaylistDescriptor(
+                    id: isLiked ? "builtin:favorites" : "playlist:\(context.id)",
+                    kind: isLiked ? .favorites : .userPlaylist,
+                    title: context.name,
+                    trackCount: count,
+                    providerRaw: MusicProviderContext.shared.current.rawValue,
+                    playlistNumericID: context.id
+                )
+            case .recents:
+                return .recent(count: count)
+            case .fm, .heartbeat, .daily:
+                return ActivePlaylistDescriptor(
+                    id: "builtin:\(context.kind.rawValue)",
+                    kind: context.kind == .fm ? .roaming : .other,
+                    title: context.name,
+                    trackCount: count
+                )
+            default:
+                return ActivePlaylistDescriptor(
+                    id: "\(context.kind.rawValue):\(context.id)",
+                    kind: .other,
+                    title: context.name,
+                    trackCount: count
+                )
+            }
+        }
+        switch source {
+        case .playlist(let id):
+            let name = AccountStore.shared.userPlaylists.first(where: { $0.id == id })?.name ?? "歌单 #\(id)"
+            return ActivePlaylistDescriptor(
+                id: "playlist:\(id)",
+                kind: .userPlaylist,
+                title: name,
+                trackCount: count,
+                playlistNumericID: id
+            )
+        case .daily:
+            return ActivePlaylistDescriptor(id: "builtin:daily", kind: .other, title: "每日推荐", trackCount: count)
+        case .cloud:
+            return ActivePlaylistDescriptor(id: "builtin:cloud", kind: .other, title: "音乐云盘", trackCount: count)
+        default:
+            return .currentQueue(count: count)
+        }
     }
 
     func playShuffled(tracks: [Track], source: PlaySource, context: PlayContext? = nil) {
@@ -1087,7 +1527,8 @@ final class PlayerService: ObservableObject {
         pendingQishuiScene = scene
         isLoadingQishuiFeed = true
         qishuiContinuation.load(state, excluding: [outgoing].compactMap { $0 },
-                                played: [played].compactMap { $0 }) { [weak self] result in
+                                played: [played].compactMap { $0 },
+                                replacingExisting: true) { [weak self] result in
             guard let self else { return }
             self.pendingQishuiScene = nil
             self.isLoadingQishuiFeed = false
@@ -1135,6 +1576,22 @@ final class PlayerService: ObservableObject {
         resumeOnForegroundAfterInterruption = false
         #endif
         RunLog.info(.playback, isPlaying ? "点击暂停" : "点击播放 \(currentTrack.map(PlaybackDiagnostics.name) ?? "（无歌曲）")")
+        if let mv = externalMVTransport {
+            if isPlaying {
+                mv.pause()
+                isPlaying = false
+                NowPlayingManager.shared.updateElapsed(progress, rate: 0)
+            } else {
+                #if os(iOS)
+                ensureAudioSessionActiveForPlayback()
+                #endif
+                mv.play()
+                isPlaying = true
+                NowPlayingManager.shared.updateElapsed(progress, rate: Double(max(0.25, mv.playbackRate)))
+            }
+            persistState()
+            return
+        }
         if isLoadingQishuiFeed || fmLoadID != nil {
             pause()
             return
@@ -1166,6 +1623,7 @@ final class PlayerService: ObservableObject {
         wasPlayingBeforeInterruption = false
         resumeOnForegroundAfterInterruption = false
         #endif
+        launchAutoPlayTask?.cancel()
         if isPlaying { RunLog.info(.playback, "暂停 \(currentTrack?.id ?? 0) at=\(Int(progress))") }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -1177,6 +1635,7 @@ final class PlayerService: ObservableObject {
             releaseCurrentPlaybackResources()
         }
         engine.pause()
+        externalMVTransport?.pause()
         isPlaying = false
         AudioSpectrum.shared.reset()
         NowPlayingManager.shared.updateElapsed(progress, rate: 0)
@@ -1192,7 +1651,10 @@ final class PlayerService: ObservableObject {
         RunLog.info(.playback, "上一首（当前 \(currentTrack?.id ?? 0)）")
         guard let idx = PlaybackAdvancePlan.previousIndex(
             queueCount: activeQueue.count, currentIndex: currentIndex,
-            isFM: isFMMode, repeatMode: repeatMode) else { return }
+            isFM: isFMMode, repeatMode: repeatMode) else {
+            if hasCurrentTrack { seek(to: 0) }
+            return
+        }
         currentIndex = idx
         if isPlaying {
             startPlaying(activeQueue[idx])
@@ -1204,10 +1666,20 @@ final class PlayerService: ObservableObject {
     /// Recomputes the current lyric line, publishing only on a change.
     /// Uses the same media-time basis as karaoke word highlighting.
     private func updateLyricsCursor(at seconds: TimeInterval, wordByWord: Bool? = nil) {
-        let wordTimed = (wordByWord ?? SettingsManager.shared.verbatimLyrics) && lyricsHaveWordTiming
+        let effectiveVerbatim = SettingsManager.shared.verbatimLyrics && !SettingsManager.shared.lowPowerMode
+        let wordTimed = (wordByWord ?? effectiveVerbatim) && lyricsHaveWordTiming
+        let effectivePlaying: Bool
+        let effectiveRate: Double
+        if let mv = externalMVTransport {
+            effectivePlaying = isPlaying && !mv.isWaitingForBuffer
+            effectiveRate = effectivePlaying ? Double(max(0.25, mv.playbackRate)) : 0
+        } else {
+            effectivePlaying = isPlaying && !isBuffering && pendingSeek == nil
+            effectiveRate = Double(engine.rate)
+        }
         // Line lyrics lead by 0.2s. Authored word timing uses its original timestamps.
-        lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: isPlaying && !isBuffering && pendingSeek == nil,
-            rate: Double(engine.rate), duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
+        lyricsCursor.synchronize(lyrics: lyrics, revision: lyricsRevision, at: seconds, playing: effectivePlaying,
+            rate: effectiveRate, duration: duration, advanceTime: wordTimed ? 0 : 0.2, timeOffset: lyricsTimeOffset)
     }
 
     /// After a user adjustment (progress, lyrics timing/source, audio quality),
@@ -1216,24 +1688,27 @@ final class PlayerService: ObservableObject {
     /// settles late; they only redraw when the lyric clock has drifted.
     private func scheduleLyricsResync() {
         lyricsResync?.cancel()
+        if externalMVTransport != nil { return }
         lyricsResync = Task { @MainActor [weak self] in
             let deadline = ContinuousClock.now + .seconds(20)
             while ContinuousClock.now < deadline {
                 guard !Task.isCancelled, let self else { return }
+                if self.externalMVTransport != nil { return }
                 if self.pendingSeek == nil, !self.isBuffering, !self.isScrubbing,
                    self.engine.currentPlaybackTime != nil { break }
                 try? await Task.sleep(for: .milliseconds(50))
             }
             for (index, delay) in [0, 400, 1200, 3000].enumerated() {
                 if delay > 0 { try? await Task.sleep(for: .milliseconds(delay)) }
-                guard !Task.isCancelled, let self else { return }
+                guard !Task.isCancelled, let self, self.externalMVTransport == nil else { return }
                 self.resyncLyricsToPlayback(force: index == 0)
             }
         }
     }
 
     private func resyncLyricsToPlayback(force: Bool) {
-        guard !isScrubbing, pendingSeek == nil, !isBuffering,
+        guard externalMVTransport == nil,
+              !isScrubbing, pendingSeek == nil, !isBuffering,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         let drift = abs(lyricsCursor.playbackTime - lyricsTimeOffset - seconds)
         progress = seconds
@@ -1248,6 +1723,24 @@ final class PlayerService: ObservableObject {
     func seek(to seconds: TimeInterval, completion: (@MainActor () -> Void)? = nil) {
         RunLog.info(.playback, "跳转 \(currentTrack?.id ?? 0) \(Int(progress))s → \(Int(seconds))s")
         guard seconds.isFinite else { return }
+        let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
+        interruptRebuffering()
+        if let mv = externalMVTransport {
+            lyricsResync?.cancel()
+            cancelQishuiFeedLoad()
+            qishuiFeedDrained = false
+            cloudHistoryReporter.discontinuity()
+            localHistory.discontinuity()
+            progress = target
+            mv.seek(to: target)
+            updateLyricsCursor(at: target)
+            lyricsCursor.seekRevision &+= 1
+            NowPlayingManager.shared.updateElapsed(target, rate: isPlaying ? Double(max(0.25, mv.playbackRate)) : 0)
+            NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
+            persistState()
+            completion?()
+            return
+        }
         scheduleLyricsResync()
         cancelQishuiFeedLoad()
         qishuiFeedDrained = false
@@ -1257,21 +1750,29 @@ final class PlayerService: ObservableObject {
         let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
         zzTrace("seek target=\(target) item=\(engine.itemID != nil) state=\(engine.state) progress=\(progress)")
         progress = target
+        NowPlayingMVController.shared.handlePlayerExplicitSeek(to: target, player: self)
         guard let itemID = engine.itemID else {
             updateLyricsCursor(at: target)
             lyricsCursor.seekRevision &+= 1
+            NowPlayingManager.shared.updateElapsed(
+                target,
+                rate: isPlaying ? Double(AudioStudioManager.shared.tuning.effectivePlaybackRate) : 0,
+                force: true
+            )
+            NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
             persistState()
             completion?()
             return
         }
         seekCompletion?()
         cancelAutoMix()
-        pendingSeek = (target, itemID)
+        pendingSeek = (target, itemID, .now)
         seekCompletion = completion
         engine.seek(to: target)
         updateLyricsCursor(at: target)
         lyricsCursor.seekRevision &+= 1
-        NowPlayingManager.shared.updateElapsed(target, rate: 0)
+        NowPlayingManager.shared.updateElapsed(target, rate: 0, force: true)
+        NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         persistState()
     }
 
@@ -1291,6 +1792,7 @@ final class PlayerService: ObservableObject {
         prefetchedStream: AudioSourceStream? = nil,
         prefetchedOfficial: SongURLData? = nil
     ) async {
+        interruptRebuffering()
         switch choice {
         case .downloaded, .cached: await switchToLocalCopy(choice)
         default:
@@ -1461,7 +1963,8 @@ final class PlayerService: ObservableObject {
     private func switchStream(to quality: AudioQuality?, alwaysHighest: Bool, choice: PlaybackSourceChoice?,
                               persistPreference: Bool = true,
                               prefetchedStream: AudioSourceStream? = nil,
-                              prefetchedOfficial: SongURLData? = nil) async {
+                              prefetchedOfficial: SongURLData? = nil,
+                              recovery: RecoveryRequest? = nil) async {
         guard !isSwitchingAudioQuality else { return }
         let settings = SettingsManager.shared
         if choice == nil, persistPreference {
@@ -1498,7 +2001,10 @@ final class PlayerService: ObservableObject {
         var generation = resolveGeneration
         let scope = offlineAccountScope
         isSwitchingAudioQuality = true
-        defer { isSwitchingAudioQuality = false }
+        defer {
+            isSwitchingAudioQuality = false
+            interruptRebuffering()
+        }
         do {
             var url: URL
             let served: String?
@@ -1599,6 +2105,15 @@ final class PlayerService: ObservableObject {
                external == nil || external?.id != .custom {
                 recordOfficialQualityCap(actual, for: track.id, sourceID: external?.id)
             }
+            if let recovery {
+                guard acceptsRecovery(recovery, track: track), !trial, let actual,
+                      !ContentDecryption.isEncrypted(url), !url.isFileURL else { return }
+                if recovery.candidate.sameSource {
+                    guard let previous = servedQuality.flatMap(AudioQuality.init(rawValue:)),
+                          AudioQualityOption.isBelow(actual, previous) else { return }
+                }
+                if let ceiling = recoveryQualityCeiling, AudioQualityOption.isBelow(ceiling, actual) { return }
+            }
             if choice == nil || external == nil, let served, served == servedQuality,
                external?.id == currentExternalSourceID, trial == isTrial {
                 if choice != nil { pinnedSource = nil; return }
@@ -1640,6 +2155,7 @@ final class PlayerService: ObservableObject {
             let previousExternalTitle = externalQualityTitle
             let previousExternalBitrate = externalBitrate
             let previousSourceID = currentExternalSourceID
+            let previousOrigin = streamOrigin
             // Hold a file lease until the replacement succeeds, so a cache trim
             // cannot remove the rollback file while the new stream is buffering.
             let previousCacheLease = audioCacheLease
@@ -1670,7 +2186,7 @@ final class PlayerService: ObservableObject {
             streamOrigin = AudioCacheOrigin(sourceID: external?.id, pin: external?.pin)
             AudioSpectrum.shared.beginPreparing()
             let loaded = await loadResolvedURL(track, url: url, durationMS: durationMS,
-                generation: generation, resumeAt: position)
+                generation: generation, resumeAt: position, temporaryQuality: recovery == nil ? nil : served)
             guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
             if case .loaded = loaded {
                 scheduleLyricsResync()
@@ -1680,7 +2196,12 @@ final class PlayerService: ObservableObject {
                 } else {
                     pinnedSource = external?.pin.map { PinnedPlaybackSource(trackID: track.id, pin: $0) }
                 }
-                if choice != nil { ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: actual)) }
+                if let choice {
+                    if recovery == nil {
+                        TrackSourcePreferenceStore.shared.remember(track: track, choice: choice, servedQuality: actual)
+                    }
+                    ToastCenter.shared.show(PlaybackSourceChoice.switchedMessage(external: external, served: actual))
+                }
                 if let actual, !alwaysHighest, actual != quality {
                     ToastCenter.shared.show("当前可播放音质为\(actual.displayName)")
                 }
@@ -1695,6 +2216,7 @@ final class PlayerService: ObservableObject {
                 externalQualityTitle = previousExternalTitle
                 externalBitrate = previousExternalBitrate
                 currentExternalSourceID = previousSourceID
+                streamOrigin = previousOrigin
                 transferredPreviousLeases = true
                 let restored = await installResolvedAsset(AVURLAsset(url: previousURL), for: track,
                     generation: generation, durationMS: nil,
@@ -1727,7 +2249,8 @@ final class PlayerService: ObservableObject {
         zzTrace("finishSeek progress=\(progress)")
         updateLyricsCursor(at: progress)
         lyricsCursor.seekRevision &+= 1
-        NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
+        NowPlayingManager.shared.updateElapsed(progress, rate: nowPlayingRate, force: true)
+        NowPlayingManager.shared.refreshBluetoothLyricsState(immediate: true)
         let completion = seekCompletion
         seekCompletion = nil
         completion?()
@@ -1735,6 +2258,11 @@ final class PlayerService: ObservableObject {
     }
 
     private func clearEngine() {
+        if let mv = externalMVTransport {
+            externalMVTransport = nil
+            isUsingExternalMVAudio = false
+            mv.stopAndMuteImmediately()
+        }
         cancelAutoMix()
         currentTrackCacheProgress = nil
         localAudioPlaybackKind = nil
@@ -1819,8 +2347,101 @@ final class PlayerService: ObservableObject {
         engine.setSpectrumTapEnabled(visible && AudioSpectrum.hasActiveConsumers)
     }
 
+    // MARK: - Repeated rebuffering (independent of the long-hang watchdog)
+
+    private var rebufferHistory = RebufferHistory()
+    private var recoveryLookup: Task<Void, Never>?
+    private var recoveryRevision = 0
+
+    private struct RecoveryRequest {
+        let revision: Int
+        let installation: UUID
+        let policy: RebufferPolicy
+        let sourceMode: PlaybackSourceMode
+        let accountScope: String?
+        let requestedAt: TimeInterval
+        let candidate: RebufferPolicy.Candidate
+    }
+
+    private func interruptRebuffering() {
+        recoveryRevision &+= 1
+        recoveryLookup?.cancel()
+        recoveryLookup = nil
+        let now = ProcessInfo.processInfo.systemUptime
+        rebufferHistory.interrupt(at: now)
+        if isPlaying, engine.state == .playing, let policy = PlaybackEnhancements.recoveryPolicy() {
+            _ = rebufferHistory.observe(.playing, at: now, policy: policy)
+        }
+    }
+
+    private var eligibleForRebuffering: Bool {
+        guard isPlaying, !isFMMode, !usesOfflineQueue, SettingsManager.shared.enhancedFeaturesEnabled,
+              externalMVTransport == nil, !autoMixStatus.isActive, pendingSeek == nil, !isScrubbing,
+              let track = currentTrack, !track.noCopyright, track.duration > 0,
+              track.provider.descriptor.audioSource != nil else { return false }
+        return RebufferHistory.permitsMedia(url: currentAudioURL, downloaded: playsDownloadedCopy,
+                                            cached: playsCachedCopy, trial: isTrial, cloud: track.isCloud,
+                                            connected: networkState.connected)
+    }
+
+    private var recoveryQualityCeiling: AudioQuality? {
+        (networkState.expensive || networkState.constrained) ? SettingsManager.shared.activePlaybackQuality.quality : nil
+    }
+
+    private func observeRebuffering(track: Track) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard let policy = PlaybackEnhancements.recoveryPolicy() else {
+            rebufferHistory = RebufferHistory()
+            return
+        }
+        let event: RebufferHistory.Event
+        if !eligibleForRebuffering || isSwitchingAudioQuality || recoveryLookup != nil {
+            event = .inactive
+        } else {
+            switch engine.state {
+            case .playing: event = .playing
+            case .loading: event = .loading
+            case .paused, .idle: event = .inactive
+            }
+        }
+        guard rebufferHistory.observe(event, at: now, policy: policy), recoveryLookup == nil else { return }
+        let mode = SettingsManager.shared.playbackSourceMode
+        let revision = recoveryRevision
+        let installation = engineInstallationID
+        let scope = offlineAccountScope
+        let currentSource = currentExternalSourceID
+        let pin = pinnedSource?.trackID == track.id ? pinnedSource?.pin : nil
+        recoveryLookup = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let choices = await RebufferSources.choices(for: track, current: currentSource, pin: pin, mode: mode)
+            guard !Task.isCancelled, let self, revision == self.recoveryRevision else { return }
+            self.recoveryLookup = nil
+            let available = choices.filter { RebufferSources.allowed($0.choice, track: track, mode: mode) }
+            guard let candidate = policy.select(from: available,
+                                                current: self.servedQuality.flatMap(AudioQuality.init(rawValue:)),
+                                                ceiling: self.recoveryQualityCeiling) else { return }
+            let request = RecoveryRequest(revision: revision, installation: installation, policy: policy, sourceMode: mode,
+                                          accountScope: scope, requestedAt: now, candidate: candidate)
+            guard self.acceptsRecovery(request, track: track) else { return }
+            await self.switchStream(to: nil, alwaysHighest: true, choice: candidate.choice, recovery: request)
+        }
+    }
+
+    /// The user may seek, pause, change accounts, turn off a source or move
+    /// to a metered network while a source is being queried.
+    private func acceptsRecovery(_ request: RecoveryRequest, track: Track) -> Bool {
+        guard request.revision == recoveryRevision, request.installation == engineInstallationID,
+              request.accountScope == offlineAccountScope, eligibleForRebuffering,
+              ProcessInfo.processInfo.systemUptime - request.requestedAt < 15,
+              PlaybackEnhancements.recoveryPolicy() == request.policy,
+              request.sourceMode == SettingsManager.shared.playbackSourceMode,
+              RebufferSources.allowed(request.candidate.choice, track: track, mode: request.sourceMode) else { return false }
+        return request.candidate.permitted(upTo: recoveryQualityCeiling)
+    }
+
     private func superviseSoundGap() {
-        let waiting = isPlaying && currentTrack != nil && engine.state != .playing
+        // Never treat an intentional MV-original-audio handoff as an audio-engine stall!
+        let waiting = externalMVTransport == nil && isPlaying && currentTrack != nil && engine.state != .playing
         #if os(iOS)
         backgroundKeepAlive.update(needed: waiting && UIApplication.shared.applicationState != .active)
         #endif
@@ -1856,6 +2477,24 @@ final class PlayerService: ObservableObject {
     }
 
     private func samplePlaybackClock() {
+        // When MV original audio owns playback, its periodic time observer drives progress & lyrics directly.
+        if externalMVTransport != nil { return }
+        // Recover automatically if a seek already finished on the deck without clearing pendingSeek.
+        if let pending = pendingSeek {
+            if engine.itemID != pending.itemID {
+                pendingSeek = nil
+            } else if engine.state == .playing,
+                      let actual = engine.currentPlaybackTime, actual.isFinite {
+                finishSeek()
+            } else if pending.requestedAt.duration(to: .now) >= .seconds(5.0),
+                      engine.state == .playing || engine.state == .paused {
+                finishSeek()
+            }
+        }
+        // Self-heal stale buffering state if the underlying engine is already actively playing.
+        if isBuffering && engine.state == .playing {
+            isBuffering = false
+        }
         guard !isScrubbing, pendingSeek == nil,
               let seconds = engine.currentPlaybackTime, seconds.isFinite else { return }
         samplePlaybackReporting(position: seconds, advancing: isPlaying && engine.state == .playing && !isBuffering)
@@ -1885,22 +2524,15 @@ final class PlayerService: ObservableObject {
     }
 
     func toggleShuffle() {
-        guard !isFMMode else { return }
-        shuffleEnabled.toggle()
-        RunLog.info(.playback, "随机播放：\(shuffleEnabled ? "开" : "关")")
-        guard let current = currentTrack else { return }
-        if shuffleEnabled {
-            reshuffle(keeping: current)
-            currentIndex = 0
+        if playbackMode.usesShuffledOrder {
+            setPlaybackMode(.listLoop, triggeredByUser: true)
         } else {
-            currentIndex = queue.firstIndex(where: { $0.id == current.id }) ?? 0
+            setPlaybackMode(.shuffle, triggeredByUser: true)
         }
     }
 
     func cycleRepeatMode() {
-        guard !isFMMode else { return }
-        repeatMode = repeatMode.next
-        RunLog.info(.playback, "循环模式：\(repeatMode.rawValue)")
+        cycleClassicRepeatMode()
     }
 
     /// Jump to a track in the upcoming list (queue panel click).
@@ -2097,8 +2729,8 @@ final class PlayerService: ObservableObject {
             queueCount: activeQueue.count, currentIndex: currentIndex,
             hasPlayNext: !playNextList.isEmpty, isFM: isFMMode,
             offlineHasCandidates: usesOfflineQueue && !nextCandidates().isEmpty,
-            repeatMode: repeatMode, qishuiFeed: source.qishuiFeed,
-            isLoadingQishuiFeed: isLoadingQishuiFeed)
+            playbackMode: playbackMode, userInitiated: userInitiated,
+            qishuiFeed: source.qishuiFeed, isLoadingQishuiFeed: isLoadingQishuiFeed)
         switch step {
         case .offline:
             pendingAutoAdvance = !userInitiated
@@ -2114,6 +2746,14 @@ final class PlayerService: ObservableObject {
                 startPlaying(track)
             }
         case .queue(let idx):
+            if idx == 0 && playbackMode.usesShuffledOrder && queue.count > 1 {
+                // Start a fresh shuffle cycle without immediately repeating the song that just ended.
+                shuffledQueue = PlaybackQueuePlan.reshuffledCycle(
+                    from: queue,
+                    avoidingFirstID: outgoingTrack?.id,
+                    keepingFirst: nil
+                )
+            }
             currentIndex = idx
             pendingAutoAdvance = !userInitiated
             if userInitiated && !isPlaying {
@@ -2133,12 +2773,20 @@ final class PlayerService: ObservableObject {
         case .waitForQishui, .idle:
             break
         }
+        MusicRoamingEngine.shared.recordTransition(
+            finishedTrack: outgoingTrack,
+            listenedSeconds: outgoingSeconds,
+            userSkipped: userInitiated
+        )
         AggregateRoamingService.shared.recordTrackTransition(
             finishedTrack: outgoingTrack,
             listenedSeconds: outgoingSeconds,
             userSkipped: userInitiated,
             in: self
         )
+        if playbackMode == .roaming {
+            MusicRoamingEngine.shared.replenishIfNeeded(in: self)
+        }
     }
 
     private func loadMoreQishui(_ state: QishuiFeedState, userInitiated: Bool) {
@@ -2174,6 +2822,12 @@ final class PlayerService: ObservableObject {
     private func handleItemEnded() {
         PlaybackDiagnostics.note("ended \(currentTrack?.id ?? 0) at=\(Int(progress)) playing=\(isPlaying) app=\(Self.appStateName)")
         scrobbleIfNeeded(completed: !isManualGaplessPromote)
+        scrobbleIfNeeded(completed: true)
+        MusicRoamingEngine.shared.recordTransition(
+            finishedTrack: currentTrack,
+            listenedSeconds: max(duration, progress),
+            userSkipped: false
+        )
 
         if sleepTimer.consumeEndOfCurrentTrack() {
             progress = duration
@@ -2186,7 +2840,20 @@ final class PlayerService: ObservableObject {
 
         guard isPlaying else { return }
 
-        if repeatMode == .one, !isFMMode {
+        if let pending = pendingPlaylistSwitch {
+            pendingPlaylistSwitch = nil
+            switchPlaylist(
+                descriptor: pending.descriptor,
+                tracks: pending.tracks,
+                source: pending.source,
+                context: pending.context,
+                timing: .immediate,
+                isRoamingTarget: pending.isRoamingTarget
+            )
+            return
+        }
+
+        if playbackMode == .singleLoop, !isFMMode {
             for reporter in platformReporters { reporter.restart() }
             seek(to: 0)
             engine.play()
@@ -2264,8 +2931,21 @@ final class PlayerService: ObservableObject {
         currentWasAdvanced = pendingAutoAdvance
         pendingAutoAdvance = false
         scrobbleIfNeeded(completed: false)
+        if let mv = externalMVTransport {
+            externalMVTransport = nil
+            isUsingExternalMVAudio = false
+            mv.stopAndMuteImmediately()
+        }
+        NowPlayingMVController.shared.handlePlayerTrackDidChange(to: track)
         clearEngine()
         releaseCurrentPlaybackResources()
+        // Clear previous track's lyrics & cursor BEFORE publishing `currentTrack` so observers
+        // (such as ChorusLocatorService) never pair track B with track A's lyrics.
+        lyrics = nil
+        resolvedLyricsSource = nil
+        lyricsSourcesWithoutLyrics = []
+        lyricsLoadFailed = false
+        lyricsCursor.activeIndex = nil
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
@@ -2278,13 +2958,8 @@ final class PlayerService: ObservableObject {
         attempts.reset()
         playbackFailure = nil
         isTrial = false
-        lyrics = nil
-        resolvedLyricsSource = nil
-        lyricsSourcesWithoutLyrics = []
-        lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
         isPlaying = true
-        lyricsCursor.activeIndex = nil
         // Before the URL is even resolved: holds the bars still rather than
         // letting them fall back to the decorative animation for the moment it
         // takes to find out whether this source can be tapped.
@@ -2576,14 +3251,16 @@ final class PlayerService: ObservableObject {
         url: URL,
         durationMS: Int?,
         generation: Int,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        temporaryQuality: String? = nil
     ) async -> ResolvedURLLoadResult {
         // Skip a CDN host that just failed to connect (see NeteaseCDNHost).
         let remote = url.isFileURL ? url : NeteaseCDNHost.preferred(for: url)
 
         return await installResolvedAsset(
             AVURLAsset(url: remote), for: track, generation: generation,
-            durationMS: durationMS, remoteURL: remote.isFileURL ? nil : remote, resumeAt: resumeAt
+            durationMS: durationMS, remoteURL: remote.isFileURL ? nil : remote, resumeAt: resumeAt,
+            temporaryQuality: temporaryQuality
         )
     }
 
@@ -2665,7 +3342,8 @@ final class PlayerService: ObservableObject {
         remoteURL: URL? = nil,
         cacheLease: UUID? = nil,
         offlineLease: OfflinePlaybackLease? = nil,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        temporaryQuality: String? = nil
     ) async -> ResolvedURLLoadResult {
         guard generation == resolveGeneration else {
             if let cacheLease { releaseAudioCacheLease(cacheLease) }
@@ -2689,9 +3367,9 @@ final class PlayerService: ObservableObject {
         if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial, !ContentDecryption.isEncrypted(remoteURL) {
             let writer = await StreamingAudioCacheWriter.make(
                 url: remoteURL, track: track,
-                requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
+                requestedQuality: temporaryQuality ?? (SettingsManager.shared.alwaysHighestAudioQuality
                     ? (servedQuality ?? SettingsManager.shared.preferredPlaybackQuality.rawValue)
-                    : SettingsManager.shared.preferredPlaybackQuality.rawValue,
+                    : SettingsManager.shared.preferredPlaybackQuality.rawValue),
                 servedQuality: servedQuality,
                 source: externalSource.map(AudioCacheSource.external) ?? .netease,
                 servedBitrate: externalSource == nil ? nil : externalBitrate,
@@ -2741,10 +3419,16 @@ final class PlayerService: ObservableObject {
         PlaybackDiagnostics.note("load \(track.id) \(asset.url.isFileURL ? "file" : (asset.url.host ?? "?")) "
             + "source=\(sourceID?.rawValue ?? "official") quality=\(servedQuality ?? "?") at=\(Int(initialPosition))")
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
+                                       autoplay: isPlaying && externalMVTransport == nil, bufferDuration: extendedBuffer ? 16 : 8,
                                        startTimeout: asset.url.isFileURL ? nil : StreamAttempts.noDataTimeout)
         PlaybackDiagnostics.note("load \(track.id) \(loaded ? "playing" : "failed") in \(String(format: "%.1f", Date().timeIntervalSince(loadStart)))s"
             + (engine.error.map { " error=\(PlaybackFailure.describe($0))" } ?? ""))
+        // Hard guard against async race: if MV original audio took over while `engine.load` was in flight,
+        // immediately pause the audio deck so both tracks can NEVER play simultaneously!
+        if externalMVTransport != nil {
+            engine.pause()
+            return .superseded
+        }
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if loaded {
             itemBecameReady(generation: generation)
@@ -2766,12 +3450,14 @@ final class PlayerService: ObservableObject {
     /// song, so a late event from either can only reach its own song.
     private func bindEngineCallbacks(track: Track, generation: Int, installationID: UUID,
                                      sourceID: AudioSourceID?, remoteURL: URL?, durationMS: Int?) {
+        interruptRebuffering()
         engine.onStateChanged = { [weak self] in
             guard let self, generation == self.resolveGeneration, installationID == self.engineInstallationID else { return }
             if self.isPlaying, self.engine.state != .idle {
                 PlaybackDiagnostics.note("engine \(self.engine.state) at=\(Int(self.livePlaybackTime)) app=\(Self.appStateName)")
             }
             self.isBuffering = self.engine.state == .loading
+            self.observeRebuffering(track: track)
             self.updateLyricsCursor(at: self.livePlaybackTime)
             NowPlayingManager.shared.updateElapsed(self.livePlaybackTime, rate: Double(self.engine.rate))
         }
@@ -3146,17 +3832,24 @@ final class PlayerService: ObservableObject {
     /// is possible: not a trial, a repeated song, the offline queue, personal
     /// FM (fetched on demand) or the end of a Qishui feed.
     private func autoMixTarget() -> Track? {
-        guard !isTrial, repeatMode != .one, !isFMMode, !usesOfflineQueue, pendingQishuiScene == nil,
+        guard !isTrial,
+              playbackMode != .singleLoop,
+              pendingPlaylistSwitch == nil,
+              !isFMMode, !usesOfflineQueue, pendingQishuiScene == nil,
               sleepTimer.state != .endOfCurrentTrack else { return nil }
         if let next = playNextList.first { return next }
         guard !activeQueue.isEmpty, currentIndex >= 0 else { return nil }
         let index = currentIndex + 1
         if index < activeQueue.count { return activeQueue[index] }
-        return repeatMode == .all && source.qishuiFeed == nil ? activeQueue.first : nil
+        return playbackMode.legacyRepeatMode == .all && source.qishuiFeed == nil ? activeQueue.first : nil
     }
 
     private func prepareAutoMixIfNeeded() {
         guard let track = currentTrack, let url = currentAudioURL else { return }
+        if SettingsManager.shared.lowPowerMode {
+            cancelAutoMixPreparation()
+            return
+        }
         let automixOn = SettingsManager.shared.automixEnabled
         let gaplessOn = !automixOn
         let enabled = !isSwitchingAudioQuality && pendingSeek == nil
@@ -3359,6 +4052,12 @@ final class PlayerService: ObservableObject {
         offlineIssue = nil
         currentWasAdvanced = true
         pendingAutoAdvance = false
+        // Clear previous track's lyrics & cursor BEFORE publishing the incoming track.
+        lyrics = nil
+        resolvedLyricsSource = nil
+        lyricsSourcesWithoutLyrics = []
+        lyricsLoadFailed = false
+        lyricsCursor.activeIndex = nil
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
         resolveGeneration += 1
@@ -3380,12 +4079,7 @@ final class PlayerService: ObservableObject {
         playbackFailure = nil
         itemRetryGeneration = nil
         isTrial = false
-        lyrics = nil
-        resolvedLyricsSource = nil
-        lyricsSourcesWithoutLyrics = []
-        lyricsLoadFailed = false
         for reporter in platformReporters { reporter.restart() }
-        lyricsCursor.activeIndex = nil
         consecutiveFailures = 0
         currentAudioURL = incoming.source.url
         bindEngineCallbacks(track: track, generation: generation, installationID: engineInstallationID,
@@ -3393,6 +4087,10 @@ final class PlayerService: ObservableObject {
                             remoteURL: incoming.source.url.isFileURL ? nil : incoming.source.url,
                             durationMS: incoming.durationMS)
         isBuffering = engine.state == .loading
+        AudioStudioManager.shared.handleTrackChanged(
+            trackKey: "\(track.provider.rawValue):\(track.id)",
+            localFileURL: incoming.source.url.isFileURL ? incoming.source.url : nil
+        )
         NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
         NowPlayingManager.shared.updateElapsed(progress, rate: Double(engine.rate))
         updateLyricsCursor(at: progress)
@@ -3409,9 +4107,10 @@ final class PlayerService: ObservableObject {
     private var offlineAccountScope: String? { AccountStore.shared.offlineScope }
     private var usesOfflineQueue: Bool { networkState.isKnown && !networkState.connected }
 
-    private func nextCandidates() -> [PlaybackQueueCandidate] {
+    private func nextCandidates(limit: Int = .max) -> [PlaybackQueueCandidate] {
         PlaybackQueuePlan.next(queue: activeQueue, currentIndex: currentIndex, inserted: playNextList,
-                               fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all && source.qishuiFeed == nil)
+                               fm: fmUpcoming, isFM: isFMMode, repeatAll: repeatMode == .all && source.qishuiFeed == nil,
+                               limit: limit)
     }
 
     /// Everything the prefetch window depends on. `@Published` fires before
@@ -3472,7 +4171,7 @@ final class PlayerService: ObservableObject {
         }
         cancelQishuiPrefetch()
         guard !SettingsManager.shared.alwaysHighestAudioQuality else { queuePrefetcher.update(nil); return }
-        let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates().map(\.track))
+        let upcoming = PrefetchLimits(tracks: prefetchCount).window(nextCandidates(limit: prefetchCount).map(\.track))
         guard !upcoming.isEmpty else { queuePrefetcher.update(nil); return }
         let pending = Set(DownloadManager.shared.pendingJobs.map(\.track.id))
         queuePrefetcher.update(.init(currentTrackID: current.id, tracks: upcoming,
@@ -3759,10 +4458,7 @@ final class PlayerService: ObservableObject {
     // MARK: - Shuffle helpers
 
     private func reshuffle(keeping first: Track) {
-        var rest = queue
-        if let index = rest.firstIndex(where: { $0.id == first.id }) { rest.remove(at: index) }
-        rest.shuffle()
-        shuffledQueue = [first] + rest
+        shuffledQueue = PlaybackQueuePlan.reshuffledCycle(from: queue, keepingFirst: first)
     }
 
     // MARK: - Persistence
@@ -3858,7 +4554,10 @@ final class PlayerService: ObservableObject {
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
                                source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
-                               automaticOrder: false, isFM: isFMMode, progress: progress)
+                               automaticOrder: false, isFM: isFMMode, progress: progress,
+                               playbackMode: playbackMode.rawValue,
+                               activePlaylistTitle: activePlaylist?.title,
+                               activePlaylistID: activePlaylist?.id)
     }
 
     func resume(_ session: PlaybackSession) throws {
@@ -3925,6 +4624,23 @@ final class PlayerService: ObservableObject {
         qishuiFeedDrained = false
         source = PlatformCatalogStore.shared.restoredPlaySource(session.source)
         if let mode = RepeatMode(rawValue: session.repeatMode) { repeatMode = mode }
+        if let pm = PlaybackMode.fromPersisted(session.playbackMode) {
+            playbackMode = pm
+            repeatMode = pm.legacyRepeatMode
+            shuffleEnabled = pm.usesShuffledOrder
+            UserDefaults.standard.set(pm.rawValue, forKey: "player.playbackMode")
+        } else {
+            let migrated = PlaybackMode(migratingRepeat: repeatMode, shuffled: session.shuffled, isFM: session.isFM)
+            playbackMode = migrated
+        }
+        if let title = session.activePlaylistTitle, !title.isEmpty, activePlaylist == nil {
+            activePlaylist = ActivePlaylistDescriptor(
+                id: session.activePlaylistID ?? "restored:\(title)",
+                kind: playbackMode == .roaming ? .roaming : .other,
+                title: title,
+                trackCount: session.queue.count
+            )
+        }
         isFMMode = session.isFM
         fmUpcoming = []
         progress = session.progress
@@ -4004,6 +4720,7 @@ final class PlayerService: ObservableObject {
                 Task { @MainActor in
                     await PlatformCatalogStore.shared.prepareCatalog()
                     savedQueue.forEach { PlatformCatalogStore.shared.restore($0) }
+                    self.scheduleAutoPlayOnLaunchIfNeeded()
                 }
             } catch { ToastCenter.shared.show(error.localizedDescription) }
             return
@@ -4020,6 +4737,155 @@ final class PlayerService: ObservableObject {
             currentTrack = activeQueue[idx]
             duration = activeQueue[idx].duration
             NowPlayingManager.shared.updateMetadata(for: activeQueue[idx], duration: duration)
+            scheduleAutoPlayOnLaunchIfNeeded()
+        }
+    }
+
+    // MARK: - External MV Original Audio & Launch Auto-Play
+
+    /// Hands audio output & playback clock over to the active Music Video's original audio track
+    /// while keeping Now Playing controls, scrubber, lyrics, and lock-screen metadata unified.
+    func attachExternalMVTransport(_ transport: any ExternalMVPlaybackTransport) {
+        resolveGeneration += 1
+        if let resolution = trackResolution {
+            resolution.task.cancel()
+            trackResolution = nil
+        }
+        cancelAutoMix()
+        engine.pause()
+        externalMVTransport = transport
+        isUsingExternalMVAudio = true
+        transport.setVolume(volume)
+        #if os(iOS)
+        ensureAudioSessionActiveForPlayback()
+        #endif
+    }
+
+    /// Releases the MV original audio track and optionally resumes normal song audio from `time`.
+    func detachExternalMVTransport(resumeAudio: Bool, seekTo time: TimeInterval? = nil) {
+        guard externalMVTransport != nil || isUsingExternalMVAudio else { return }
+        let oldTransport = externalMVTransport
+        externalMVTransport = nil
+        isUsingExternalMVAudio = false
+        oldTransport?.muteExternalAudioImmediately()
+        if let time, time.isFinite, time >= 0 {
+            let clamped = duration > 0 ? min(time, duration) : time
+            progress = clamped
+            updateLyricsCursor(at: clamped)
+            lyricsCursor.seekRevision &+= 1
+        }
+        if resumeAudio, currentTrack != nil {
+            if engine.hasCurrentItem {
+                #if os(iOS)
+                ensureAudioSessionActiveForPlayback()
+                #endif
+                engine.seek(to: progress)
+                engine.play()
+                isPlaying = true
+                NowPlayingManager.shared.updateElapsed(progress, rate: Double(AudioStudioManager.shared.tuning.effectivePlaybackRate))
+            } else {
+                resumePlaybackReliably(reason: "mv-audio-handoff")
+            }
+        }
+    }
+
+    /// Receives live clock ticks from the active MV original audio track so scrubber & lyrics track 1:1.
+    func updateExternalMVClock(time: TimeInterval, duration mvDuration: TimeInterval?, isPlaying mvPlaying: Bool, rate: Double) {
+        guard externalMVTransport != nil else { return }
+        if time.isFinite && time >= 0 {
+            progress = time
+        }
+        if duration <= 0, let mvDuration, mvDuration.isFinite, mvDuration > 1 {
+            duration = mvDuration
+        }
+        if isPlaying != mvPlaying {
+            isPlaying = mvPlaying
+        }
+        updateLyricsCursor(at: progress)
+        NowPlayingManager.shared.updateElapsed(progress, rate: mvPlaying ? rate : 0)
+    }
+
+    func advanceFromExternalMVEnd() {
+        guard externalMVTransport != nil else { return }
+        if sleepTimer.consumeEndOfCurrentTrack() {
+            pause()
+            return
+        }
+        advanceToNext(userInitiated: false)
+    }
+
+    /// Pure decision helper so launch auto-play policy can be unit-tested cleanly.
+    nonisolated static func shouldAutoPlayOnLaunch(
+        enhancedFeaturesEnabled: Bool,
+        autoPlayOnLaunchEnabled: Bool,
+        hasRestoredTrack: Bool,
+        alreadyPlaying: Bool,
+        isRunningTests: Bool,
+        voiceMicOrInterrupted: Bool
+    ) -> Bool {
+        enhancedFeaturesEnabled
+            && autoPlayOnLaunchEnabled
+            && hasRestoredTrack
+            && !alreadyPlaying
+            && !isRunningTests
+            && !voiceMicOrInterrupted
+    }
+
+    private func scheduleAutoPlayOnLaunchIfNeeded() {
+        guard !hasTriggeredLaunchAutoPlay else { return }
+        hasTriggeredLaunchAutoPlay = true
+        scheduleAutomaticResume(returning: false)
+    }
+
+    func scheduleAutomaticResume(returning: Bool) {
+        if returning && !HostFeature.resumeOnReturn.enabled() { return }
+        guard let expectedTrack = currentTrack?.id, !isBuffering, !showsPlaybackLoading else { return }
+        let runningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        guard Self.shouldAutoPlayOnLaunch(
+            enhancedFeaturesEnabled: SettingsManager.shared.enhancedFeaturesEnabled,
+            autoPlayOnLaunchEnabled: SettingsManager.shared.autoPlayOnLaunchEnabled,
+            hasRestoredTrack: currentTrack != nil,
+            alreadyPlaying: isPlaying,
+            isRunningTests: runningTests,
+            voiceMicOrInterrupted: false
+        ) else { return }
+
+        launchAutoPlayTask?.cancel()
+        launchAutoPlayTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            #if os(iOS)
+            guard !returning || (HostFeature.resumeOnReturn.enabled() && UIApplication.shared.applicationState == .active) else { return }
+            let session = AVAudioSession.sharedInstance()
+            let blocked = self.isAudioSessionInterrupted
+                || session.secondaryAudioShouldBeSilencedHint
+                || Self.isIOSRouteUsingVoiceMicrophone()
+            #else
+            let blocked = false
+            #endif
+            guard Self.shouldAutoPlayOnLaunch(
+                enhancedFeaturesEnabled: SettingsManager.shared.enhancedFeaturesEnabled,
+                autoPlayOnLaunchEnabled: SettingsManager.shared.autoPlayOnLaunchEnabled,
+                hasRestoredTrack: self.currentTrack?.id == expectedTrack,
+                alreadyPlaying: self.isPlaying || self.showsPlaybackLoading || self.isBuffering,
+                isRunningTests: runningTests,
+                voiceMicOrInterrupted: blocked
+            ) else { return }
+            RunLog.info(.playback, "启动自动续播触发：\(self.currentTrack.map(PlaybackDiagnostics.name) ?? "") at=\(Int(self.progress))s")
+            self.resumePlaybackReliably(reason: "launch-auto-play")
+            // Single verification retry if the first auto-play attempt silently failed to start
+            // (prevents CodaTweak v1.36's stuck-autoplay edge case).
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            #if os(iOS)
+            guard UIApplication.shared.applicationState == .active else { return }
+            #endif
+            guard SettingsManager.shared.enhancedFeaturesEnabled,
+                  SettingsManager.shared.autoPlayOnLaunchEnabled,
+                  self.currentTrack?.id == expectedTrack,
+                  !self.isPlaying, !self.isBuffering else { return }
+            RunLog.info(.playback, "启动自动续播校验重试：\(self.currentTrack.map(PlaybackDiagnostics.name) ?? "")")
+            self.resumePlaybackReliably(reason: "launch-auto-play-retry")
         }
     }
 

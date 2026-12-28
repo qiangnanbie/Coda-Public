@@ -16,32 +16,24 @@ struct AboutSections: View {
                 if let commit = info.commit {
                     LabeledContent { Text(commit) } label: { Label("提交", systemImage: "arrow.triangle.branch") }
                 }
-                LabeledContent { Text(info.developer) } label: { Label("开发者", systemImage: "person") }
+                LabeledContent { Text(info.developerWithCustomAccount) } label: { Label("开发者", systemImage: "person") }
             }
             .textSelection(.enabled)
 
-            if let upstreamURL = info.upstreamURL {
-                AboutLinkRow(title: "原作者", systemImage: "person.2",
-                             detail: AppAboutInfo.upstreamRepository, url: upstreamURL)
-            }
-
             AboutUpdateRows()
 
-            if let url = info.websiteURL {
+            if let url = info.customWebsiteURL ?? info.websiteURL {
                 AboutLinkRow(title: "官网", systemImage: "globe", detail: AppAboutInfo.displayAddress(url), url: url)
             }
-            if let url = info.repositoryURL {
+            if let url = info.customRepositoryURL ?? info.repositoryURL {
                 AboutLinkRow(title: "GitHub 仓库", systemImage: "chevron.left.forwardslash.chevron.right",
-                             detail: info.repository, url: url)
+                             detail: AppAboutInfo.displayAddress(url), url: url)
             }
-            if let url = info.communityURL {
-                AboutLinkRow(title: "交流群", systemImage: "bubble.left.and.bubble.right", detail: "Telegram", url: url)
+            if let url = info.customIssuesURL ?? info.issuesURL {
+                AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: AppAboutInfo.displayAddress(url), url: url)
             }
-            if let url = info.issuesURL {
-                AboutLinkRow(title: "问题反馈", systemImage: "exclamationmark.bubble", detail: nil, url: url)
-            }
-            if let url = info.releasesURL {
-                AboutLinkRow(title: "版本发布", systemImage: "shippingbox", detail: nil, url: url)
+            if let url = info.customReleasesURL ?? info.releasesURL {
+                AboutLinkRow(title: "版本发布", systemImage: "shippingbox", detail: AppAboutInfo.displayAddress(url), url: url)
             }
 
             NavigationLink(value: Destination.settings(.licenses)) {
@@ -60,7 +52,7 @@ struct AboutSections: View {
         } header: {
             SettingsPageHeader("关于")
         } footer: {
-            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。当前版本为基于 \(AppAboutInfo.upstreamRepository) 的独立修改版，问题请在本仓库反馈。")
+            Text("Coda 是开源的第三方音乐播放器，以 GNU AGPL v3.0 发布，使用并参考了多个开源项目。内容版权归原权利人所有。当前版本为南离 Studio 开源修改版，问题请在本仓库反馈。")
         }
     }
 }

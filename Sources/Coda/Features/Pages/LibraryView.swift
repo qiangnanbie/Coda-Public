@@ -7,7 +7,9 @@ struct LibraryView: View {
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var aggregate = AggregateMode.shared
+    @ObservedObject private var settings = SettingsManager.shared
     @State private var showSettings = false
+    @AppStorage(HostFeature.podcastLibrary.key) private var podcastsEnabled = true
 
     var phoneLayout = PhonePageLayout()
     private var isPhone: Bool { phoneLayout.isEnabled }
@@ -55,6 +57,9 @@ struct LibraryView: View {
                 showSettings = false
                 openDestination(destination)
             })
+            .onReceive(NotificationCenter.default.publisher(for: .codaDismissSettingsForBackgroundAdjust)) { _ in
+                showSettings = false
+            }
         }
     }
 
@@ -79,6 +84,8 @@ struct LibraryView: View {
                 accountHeader
                     .padding(.horizontal, phoneLayout.contentInset)
                     .padding(.top, Theme.Spacing.component)
+                LocalFavoritesLibrarySection()
+                    .padding(.horizontal, phoneLayout.contentInset)
                 if !aggregate.providers.isEmpty { AggregateLibrarySections() }
                 PlayerClearanceSpacer()
             }

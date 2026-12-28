@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The active page supplies the same color to its system bar and window safe areas.
@@ -362,12 +363,14 @@ private final class NavigationGlassController: UIViewController {
     var pageBackground: UIColor?
     var dark = false
     var reduceTransparency = false
+    private var bgCancellables: Set<AnyCancellable> = []
 
     private struct AppliedState: Equatable {
         let dark: Bool
         let reduceTransparency: Bool
         let userInterfaceStyle: UIUserInterfaceStyle
         let backgroundRGBA: String?
+        let customBackgroundActive: Bool
         let targetID: ObjectIdentifier
     }
 
@@ -379,6 +382,17 @@ private final class NavigationGlassController: UIViewController {
         view = UIView()
         view.isUserInteractionEnabled = false
         view.accessibilityElementsHidden = true
+        let store = CustomBackgroundStore.shared
+        Publishers.Merge(
+            store.$enabled.map { _ in () }.eraseToAnyPublisher(),
+            store.$imageRevision.map { _ in () }.eraseToAnyPublisher()
+        )
+        .sink { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.applyAppearance()
+            }
+        }
+        .store(in: &bgCancellables)
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -408,6 +422,7 @@ private final class NavigationGlassController: UIViewController {
         guard isViewLoaded, view.window != nil,
               let bar = navigationController?.navigationBar else { return }
 
+        let customBgActive = CustomBackgroundStore.shared.isActive && pageBackground == nil
         let targetObject: AnyObject = navigationOwner?.navigationItem ?? bar
         let rgbaKey: String? = reduceTransparency
             ? Self.rgbaSignature(of: pageBackground, traitCollection: traitCollection)
@@ -417,6 +432,7 @@ private final class NavigationGlassController: UIViewController {
             reduceTransparency: reduceTransparency,
             userInterfaceStyle: traitCollection.userInterfaceStyle,
             backgroundRGBA: rgbaKey,
+            customBackgroundActive: customBgActive,
             targetID: ObjectIdentifier(targetObject)
         )
         guard nextState != lastApplied else { return }
@@ -424,7 +440,11 @@ private final class NavigationGlassController: UIViewController {
 
         let appearance = UINavigationBarAppearance()
         appearance.configureWithTransparentBackground()
-        if reduceTransparency {
+        if customBgActive {
+            appearance.backgroundEffect = nil
+            appearance.backgroundColor = .clear
+            appearance.shadowColor = .clear
+        } else if reduceTransparency {
             appearance.backgroundColor = pageBackground ?? .systemBackground
         } else {
             appearance.backgroundEffect = UIBlurEffect(style: dark
@@ -438,7 +458,13 @@ private final class NavigationGlassController: UIViewController {
         // Keep the scroll-edge bar transparent so each page's own background shows
         // through without painting an opaque dark block over a light parent during pop.
         let scrollEdge = UINavigationBarAppearance()
-        scrollEdge.configureWithTransparentBackground()
+        if customBgActive {
+            scrollEdge.configureWithTransparentBackground()
+            scrollEdge.backgroundColor = .clear
+        } else {
+            scrollEdge.configureWithOpaqueBackground()
+            scrollEdge.backgroundColor = pageBackground ?? .systemBackground
+        }
         scrollEdge.shadowColor = .clear
 
         // Apply per-page on `navigationItem` rather than mutating the shared

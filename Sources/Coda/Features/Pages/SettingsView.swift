@@ -18,6 +18,13 @@ enum SettingsPage: Hashable {
     case storage
     case sync
     case runLog
+    case customBackground
+    #if os(iOS)
+    case widget
+    #endif
+    case listenTogether
+    case featureControls
+    case featureGuide
     case about
     case licenses
 }
@@ -72,6 +79,29 @@ struct SettingsView: View {
             }
 
             Section {
+                SettingsPageLink(page: .featureGuide, title: "使用说明与功能百科", systemImage: "book")
+                SettingsPageLink(page: .featureControls, title: "功能开关", systemImage: "switch.2")
+                SettingsPageLink(page: .customBackground, title: "自定义背景", systemImage: "photo.on.rectangle.angled") {
+                    Text(CustomBackgroundStore.shared.isActive ? "已开启" : "已关闭")
+                }
+                #if os(iOS)
+                SettingsPageLink(page: .widget, title: "桌面小组件", systemImage: "square.grid.2x2")
+                #endif
+                Button {
+                    ListenTogetherService.shared.isSheetPresented = true
+                } label: {
+                    HStack {
+                        Label("一起听", systemImage: "person.2.wave.2")
+                        Spacer()
+                        Text(ListenTogetherService.shared.isActive ? "房间中" : "局域网/远程")
+                            .font(Theme.Typography.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .pageFormNavigationRow()
+            }
+
+            Section {
                 SettingsPageLink(page: .customSources, title: "自定义源管理", systemImage: "waveform.badge.plus")
                 PluginsSettingsLink()
             }
@@ -114,6 +144,13 @@ struct SettingsPageView: View {
         case .storage: StorageSettingsPage()
         case .sync: SyncSettingsPage()
         case .runLog: RunLogView()
+        case .customBackground: CustomBackgroundSettingsPage()
+        #if os(iOS)
+        case .widget: WidgetSettingsPage()
+        #endif
+        case .listenTogether: ListenTogetherSheet()
+        case .featureControls: FeatureControlsPage()
+        case .featureGuide: FeatureGuidePage()
         case .about: AboutSettingsPage()
         case .licenses: OpenSourceLicensesView()
         }
@@ -226,7 +263,7 @@ private struct SyncSettingsLink: View {
 // MARK: - Pages
 
 /// The grouped form shared by the settings root and its pages.
-private struct SettingsPageForm<Content: View>: View {
+struct SettingsPageForm<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
@@ -262,6 +299,67 @@ private extension View {
     }
 }
 
+#if os(iOS)
+private enum AutoPlayModeOption: Int, CaseIterable, Identifiable {
+    case off = 0
+    case firstLaunch = 1
+    case everyOpen = 2
+
+    var id: Int { rawValue }
+    var title: String {
+        switch self {
+        case .off: return "关闭"
+        case .firstLaunch: return "首次进入自动播放"
+        case .everyOpen: return "每次打开自动播放"
+        }
+    }
+    var summary: String {
+        switch self {
+        case .off: return "打开应用后等待手动播放。"
+        case .firstLaunch: return "仅杀掉重开那一次自动继续播放，切后台回来不触发。"
+        case .everyOpen: return "杀掉重开或从后台回到前台时都会自动继续播放（通话或麦克风占用时跳过）。"
+        }
+    }
+}
+
+private struct AutoPlayModePickerRow: View {
+    @ObservedObject var settings: SettingsManager
+    @AppStorage(HostFeature.resumeOnReturn.key) private var resumeOnReturn = false
+
+    private var selection: Binding<AutoPlayModeOption> {
+        Binding {
+            if !settings.autoPlayOnLaunchEnabled { return .off }
+            return resumeOnReturn ? .everyOpen : .firstLaunch
+        } set: { mode in
+            switch mode {
+            case .off:
+                settings.autoPlayOnLaunchEnabled = false
+                resumeOnReturn = false
+            case .firstLaunch:
+                settings.autoPlayOnLaunchEnabled = true
+                resumeOnReturn = false
+            case .everyOpen:
+                settings.autoPlayOnLaunchEnabled = true
+                resumeOnReturn = true
+            }
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Picker("自动播放", selection: selection) {
+                ForEach(AutoPlayModeOption.allCases) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            Text(selection.wrappedValue.summary)
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+#endif
+
 private struct GeneralSettingsPage: View {
     @EnvironmentObject private var settings: SettingsManager
 
@@ -270,6 +368,9 @@ private struct GeneralSettingsPage: View {
         SettingsPageForm {
             Section("外观") {
                 themePicker
+            }
+            Section("启动与续播") {
+                Toggle("打开应用自动继续播放", isOn: $settings.autoPlayOnLaunchEnabled)
             }
             Section {
                 Toggle("桌面歌词", isOn: $settings.showDesktopLyrics)
@@ -310,6 +411,24 @@ private struct GeneralSettingsPage: View {
                 if UIDevice.current.userInterfaceIdiom == .phone {
                     toggle("摇一摇切换横竖屏", detail: "开启系统竖排方向锁定时也可切换", isOn: $settings.shakeToRotate)
                 }
+            }
+            Section {
+                AutoPlayModePickerRow(settings: settings)
+            } header: {
+                Text("启动与续播")
+            } footer: {
+                Text("自动继续上次的歌曲与进度；通话或使用麦克风时跳过。")
+            }
+            Section {
+                toggle("新版快捷歌单与统一播放模式按钮", detail: "开启后左侧为快捷歌单切换，右侧为统一 5 模式按钮；关闭则使用经典随机/循环按钮。", isOn: $settings.unifiedPlaybackControlsEnabled)
+                Picker("锁屏播控栏左侧按钮", selection: $settings.lockScreenLeftActionStyle) {
+                    ForEach(LockScreenLeftActionStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                toggle("锁屏额外实时活动卡片", detail: "在锁屏底部显示额外的播放控制卡片。", isOn: $settings.lockScreenLiveActivityControlsEnabled)
+            } header: {
+                Text("锁屏播控")
             }
             Section {
                 let diagnostics = SiriCapabilityDiagnostics.shared
@@ -364,6 +483,37 @@ private struct AudioAndCacheSettingsPage: View {
             SettingsPageHeader("音质与缓存")
 
             PlaybackSourceModeSection()
+
+            PlaybackEnhancementSettingsSection()
+
+            Section {
+                Toggle("最高音质优先多源比对", isOn: $settings.preferHighestQualityOverSpeed)
+                Toggle("多平台原生 MV", isOn: $settings.mvFeatureEnabled)
+                if settings.mvFeatureEnabled {
+                    Picker("MV 默认画质", selection: $settings.mvPreferredQuality) {
+                        ForEach(MVPreferredQuality.allCases) { q in
+                            Text(q.displayName).tag(q)
+                        }
+                    }
+                    Picker("MV 呈现方式", selection: $settings.mvPresentationStyle) {
+                        ForEach(MVPresentationStyle.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    Picker("MV 音频源", selection: $settings.mvAudioSourceMode) {
+                        ForEach(MVAudioSourceMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    Toggle("MV 作为播放页动态背景", isOn: $settings.mvAsDynamicBackgroundEnabled)
+                    Toggle("MV 跟随歌曲进度", isOn: $settings.mvSyncWithLyricsAndProgress)
+                    Toggle("切歌自动跟随播放下一首 MV", isOn: $settings.mvAutoFollowNextTrack)
+                }
+            } header: {
+                Text("多平台 MV")
+            } footer: {
+                Text("默认关闭以省电；开启后在播放页功能栏、歌曲菜单与全屏播放器中可用。关闭会释放 MV 播放器与缓存。")
+            }
 
             Section {
                 #if os(macOS)
@@ -536,6 +686,7 @@ private struct StorageSettingsPage: View {
 
     var body: some View {
         SettingsPageForm {
+            StorageBudgetSection(model: model)
             // On iPhone the sheet's openDestination closes settings first.
             #if os(macOS)
             StorageSpaceSections(model: model, pendingDeletion: $pendingDeletion,

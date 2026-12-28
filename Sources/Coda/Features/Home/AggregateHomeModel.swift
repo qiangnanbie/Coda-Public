@@ -37,6 +37,20 @@ final class AggregateProviderHome: ObservableObject, Identifiable {
         let saved = provider.homeModules.contains(.scenes) ? QishuiSceneCache.load(userID: userID) : []
         scenes = saved
         isLoadingScenes = saved.isEmpty
+        if SettingsManager.shared.homeSnapshotCacheEnabled {
+            let cacheKey = id
+            Task { @MainActor [weak self] in
+                let snapshot = await Task.detached(priority: .userInitiated) {
+                    HomeSnapshotCache.load(key: cacheKey)
+                }.value
+                guard let self, let snapshot else { return }
+                if self.daily.isEmpty { self.daily = snapshot.daily }
+                if self.radars.isEmpty { self.radars = snapshot.radars }
+                if self.albums.isEmpty { self.albums = snapshot.albums.map(\.model) }
+                if self.artists.isEmpty { self.artists = snapshot.artists.map(\.model) }
+                self.discovery.hydrateSnapshot(playlists: snapshot.discoveryPlaylists, songs: snapshot.discoverySongs)
+            }
+        }
     }
 
     var dailyTitle: String { Self.dailyTitle(of: provider) }

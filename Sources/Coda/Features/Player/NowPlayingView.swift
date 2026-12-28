@@ -87,6 +87,8 @@ struct NowPlayingView: View {
         var id: String { "audioStudio" }
     }
     @State private var activeActionSheet: ActionBarSheet?
+    @State private var showExternalPlaylistSwitcher = false
+    @State private var showExternalModePicker = false
 
     #if os(iOS)
     private static let portraitMiniArtworkSize: CGFloat = 48
@@ -119,6 +121,21 @@ struct NowPlayingView: View {
             // stretch the ZStack and push the corner overlays off-screen.
             .frame(width: geo.size.width)
             .environment(\.playlistPanelSelected, playlistTrack != nil)
+            .onChange(of: player.playlistSwitcherPresentationToken) { _ in
+                showExternalPlaylistSwitcher = true
+            }
+            .onChange(of: player.playbackModeSheetPresentationToken) { _ in
+                showExternalModePicker = true
+            }
+            .sheet(isPresented: $showExternalPlaylistSwitcher) {
+                QuickPlaylistSwitcherSheet()
+                    .environmentObject(player)
+                    .environmentObject(account)
+            }
+            .sheet(isPresented: $showExternalModePicker) {
+                PlaybackModePickerSheet()
+                    .environmentObject(player)
+            }
             .sheet(item: $activeActionSheet) { _ in
                 AudioStudioSheet(initialTab: .effects)
                     .environmentObject(player)
@@ -1252,6 +1269,16 @@ struct NowPlayingView: View {
                 togglePlaylistPanel()
             }
             .disabled(player.currentTrack == nil)
+
+        case .mv:
+            if settings.mvFeatureEnabled {
+                iPadPanelButton("play.tv", label: "播放 MV", selected: false) {
+                    if let track = player.currentTrack {
+                        MusicVideoPresentationController.shared.open(for: track, startInFullScreen: true)
+                    }
+                }
+                .disabled(player.currentTrack == nil)
+            }
         }
     }
 
@@ -2062,6 +2089,14 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: open)
         }
         Divider()
+        if SettingsManager.shared.mvFeatureEnabled {
+            Button {
+                MusicVideoPresentationController.shared.open(for: track, startInFullScreen: true)
+            } label: {
+                Label("播放 MV", systemImage: "play.tv")
+            }
+            Divider()
+        }
         if track.album.id != 0 {
             let album = track.album
             Button { open(.album(album.id)) } label: {
@@ -2107,6 +2142,16 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
             }
         }
         TrackDownloadActions(track: track, showsIcons: true, onOpenDestination: open)
+        if SettingsManager.shared.mvFeatureEnabled {
+            Button {
+                #if os(macOS)
+                showsMorePopover = false
+                #endif
+                MusicVideoPresentationController.shared.open(for: track, startInFullScreen: true)
+            } label: {
+                Label("播放 MV", systemImage: "play.tv")
+            }
+        }
         if LocalImportedMusic.shared.isLocalImport(track.id) {
             Divider()
             LocalImportedTrackMenuItems(track: track)
@@ -2139,24 +2184,25 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
 
     @ViewBuilder
     private var playbackControls: some View {
-        if player.isFMMode {
-            Button { player.fmTrash() } label: {
-                Label("不喜欢，换一首", systemImage: "trash")
+        Menu {
+            ForEach(PlaybackMode.allCases) { mode in
+                Button {
+                    player.setPlaybackMode(mode, triggeredByUser: true)
+                } label: {
+                    if player.playbackMode == mode {
+                        Label("\(mode.displayName) ✓", systemImage: mode.symbolName)
+                    } else {
+                        Label(mode.displayName, systemImage: mode.symbolName)
+                    }
+                }
             }
-        } else {
-            #if os(macOS)
-            Button { player.cycleQueueOrder() } label: {
-                Label(player.queueOrder.controlHelp, systemImage: player.queueOrder.symbolName)
-            }
-            #else
-            Toggle(isOn: Binding(get: { player.shuffleEnabled }, set: { _ in player.toggleShuffle() })) {
-                Label("随机播放", systemImage: "shuffle")
-            }
-            #endif
-            Button { player.cycleRepeatMode() } label: {
-                Label(player.repeatMode == .one ? "单曲循环" : (player.repeatMode == .off ? "循环关闭" : "列表循环"),
-                      systemImage: player.repeatMode == .one ? "repeat.1" : "repeat")
-            }
+        } label: {
+            Label("播放模式（\(player.playbackMode.displayName)）", systemImage: player.playbackMode.symbolName)
+        }
+        Button {
+            player.requestOpenPlaylistSwitcher()
+        } label: {
+            Label("快捷切换歌单", systemImage: "music.note.list")
         }
         #if os(iOS)
         Button {
@@ -2164,7 +2210,6 @@ struct NowPlayingTrackMoreMenu: View, Equatable {
         } label: {
             Label("播放列表", systemImage: "list.bullet")
         }
-        .disabled(player.isFMMode)
         #endif
     }
 

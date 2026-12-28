@@ -329,7 +329,9 @@ struct SearchView: View {
     private var phoneLayout = PhonePageLayout()
     @StateObject private var session: SearchSession
     @ObservedObject private var mode = AggregateMode.shared
+    @AppStorage(HostFeature.suggestions.key) private var suggestionsEnabled = true
     @EnvironmentObject private var account: AccountStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var searchText: String = ""
     @State private var searchKeywords: [String] = []
     @FocusState private var searchFocused: Bool
@@ -346,6 +348,7 @@ struct SearchView: View {
 
     var body: some View {
         searchPage
+        .background(CustomBackgroundPageSurface(fallback: Theme.LikedMusic.background(colorScheme), clearsOnMac: true))
         .onSubmit(of: .search) {
             session.setQuery(searchText)
             #if os(iOS)
@@ -361,11 +364,11 @@ struct SearchView: View {
                                 ? String(localized: "搜索")
                                 : String(localized: "搜索：\(searchText)"))
         .onChange(of: mode.searchProviders) { session.platformsChanged(to: $0) }
-        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(searchText)") {
+        .task(id: "\(MusicProviderContext.shared.current.rawValue):keywords:\(suggestionsEnabled):\(searchText)") {
             searchKeywords = []
             let provider = MusicProviderContext.shared.current
             let keyword = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard provider.supports(.searchSuggestions) else { return }
+            guard suggestionsEnabled, provider.supports(.searchSuggestions) else { return }
             do {
                 try await Task.sleep(for: .milliseconds(250))
                 let items = try await SearchKeywords.load(provider: provider, keyword: keyword)
@@ -441,9 +444,9 @@ struct SearchView: View {
             guard !Task.isCancelled, focusRequested else { return }
             focusRequested = false
             #if os(macOS)
-            // On iPad, opening Explore must not raise the keyboard; the field
-            // focuses only when tapped.
             searchFocused = true
+            #else
+            if UIDevice.current.userInterfaceIdiom == .phone { searchFocused = true }
             #endif
         }
         .onDisappear { searchFocused = false }
@@ -478,7 +481,7 @@ struct SearchView: View {
                         .aboveHorizontalScroller()
                 }
                 #endif
-                if MusicProviderContext.shared.current.supports(.searchSuggestions) {
+                if suggestionsEnabled, MusicProviderContext.shared.current.supports(.searchSuggestions) {
                     keywordChips
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("searchKeywordChips")

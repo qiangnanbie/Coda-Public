@@ -151,6 +151,7 @@ struct StorageSpaceSections: View {
     #endif
     let onManageDownloads: () -> Void
     @EnvironmentObject private var settings: SettingsManager
+    @State private var isExportingAudioCache = false
 
     var body: some View {
         Group {
@@ -393,6 +394,22 @@ struct StorageSpaceSections: View {
                 Image(systemName: item.icon)
             }
             if item.isDeletable {
+                if item == .cache(.musicCache) {
+                    if isExportingAudioCache {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button("导出") {
+                            isExportingAudioCache = true
+                            Task {
+                                await CacheExportService.exportAudioCacheInteractive()
+                                isExportingAudioCache = false
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(busy || (size ?? 0) == 0)
+                        .accessibilityLabel(Text("导出歌曲缓存"))
+                    }
+                }
                 if isClearing(item) {
                     ProgressView().controlSize(.small)
                 } else {
