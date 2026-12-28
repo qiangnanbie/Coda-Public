@@ -404,7 +404,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				579F287B9B2563ECED9A522E /* CodaIOSApp.swift in Sources */,
+				ADD4383266BDCEB70E639FBE /* CodaIOSApp.swift in Sources */,
 				C4A1D9E27B3F48019E5A1B2D /* Intents.intentdefinition in Sources */,
 				A1B2C3D4E5F6000000000002 /* CodaPlaybackActivityAttributes.swift in Sources */,
 			);
