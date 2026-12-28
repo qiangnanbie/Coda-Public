@@ -40,6 +40,32 @@ enum LibraryPlaylistOrder {
     }
 }
 
+/// How the library lays out its playlists; the user picks it on the page.
+enum LibraryPlaylistLayout: String, CaseIterable, Identifiable {
+    /// Every platform's lists in one grid.
+    case merged
+    /// One horizontally scrolling row per platform.
+    case byPlatform
+
+    static let storageKey = "libraryPlaylistLayout"
+
+    var id: String { rawValue }
+
+    var title: LocalizedStringKey {
+        switch self {
+        case .merged: "合并显示"
+        case .byPlatform: "按平台分组"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .merged: "square.grid.2x2"
+        case .byPlatform: "rectangle.grid.1x2"
+        }
+    }
+}
+
 /// Every playlist of one platform, as a grid.
 struct PlatformPlaylistsView: View {
     let provider: MusicProvider
@@ -852,6 +878,8 @@ struct AggregateLibrarySections: View {
     /// The enclosing List already insets its section contents.
     var insetsHeaders = true
     @AppStorage(LibraryPlaylistOrder.storageKey) private var storedOrder = ""
+    @AppStorage(LibraryPlaylistLayout.storageKey) private var layout = LibraryPlaylistLayout.byPlatform
+    @State private var isReorderingAll = false
     @State private var renaming: LibraryPlaylistEntry?
     @State private var renameText = ""
     @State private var removing: LibraryPlaylistEntry?
@@ -948,7 +976,14 @@ struct AggregateLibrarySections: View {
     private var playlistSection: some View {
         let entries = LibraryPlaylistOrder.apply(LibraryPlaylistOrder.decode(storedOrder), to: defaultEntries)
         return VStack(alignment: .leading, spacing: sectionSpacing) {
-            platformShelves(entries)
+            playlistSortRow(count: entries.count)
+            Group {
+                if layout == .merged {
+                    mergedPlaylistGrid(entries)
+                } else {
+                    platformShelves(entries)
+                }
+            }
             .alert("重命名歌单", isPresented: Binding(get: { renaming != nil },
                                                  set: { if !$0 { renaming = nil } })) {
                 TextField("歌单名称", text: $renameText)
@@ -967,7 +1002,79 @@ struct AggregateLibrarySections: View {
                                   : "「\(entry.playlist.name)」将从\(entry.provider.name)的收藏中移除。")
             }
         }
+        .sheet(isPresented: $isReorderingAll) {
+            LibraryPlaylistOrderSheet(entries: entries, showsPlatform: true) { ordered in
+                storedOrder = LibraryPlaylistOrder.encode(ordered?.map(\.id) ?? [])
+            }
+        }
         .accessibilityElement(children: .contain)
+    }
+
+    private func playlistSortRow(count: Int) -> some View {
+        HStack(spacing: Theme.Spacing.small) {
+            Menu {
+                Picker("显示方式", selection: $layout) {
+                    ForEach(LibraryPlaylistLayout.allCases) { option in
+                        Label(option.title, systemImage: option.systemImage).tag(option)
+                    }
+                }
+                .pickerStyle(.inline)
+                Divider()
+                Button { isReorderingAll = true } label: {
+                    Label("调整歌单顺序…", systemImage: "arrow.up.arrow.down")
+                }
+                .disabled(count < 2)
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("排序")
+                        .font(Theme.Typography.secondary.weight(.semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .frame(height: 36)
+                .libraryGlass(in: Capsule(), interactive: true)
+            }
+            .accessibilityLabel("排序与显示方式")
+            Text("\(count) 个歌单")
+                .font(Theme.Typography.secondary)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, inset)
+    }
+
+    private func mergedPlaylistGrid(_ entries: [LibraryPlaylistEntry]) -> some View {
+        #if os(iOS)
+        CardGrid(minWidth: 140, fixedColumnWidth: false, compactColumns: 3) {
+            ForEach(entries) { entry in
+                Button { openDestination(.playlist(entry.playlist.id)) } label: {
+                    PlaylistCoverCard(playlist: entry.playlist, cornerRadius: Theme.Radius.compactCover,
+                                      badge: entry.provider,
+                                      badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"),
+                                      showsPlayCount: false)
+                }
+                .buttonStyle(.interactiveCard)
+                .contextMenu { playlistMenu(entry) }
+            }
+        }
+        .padding(.horizontal, inset)
+        #else
+        CardGrid {
+            ForEach(entries) { entry in
+                Button { openDestination(.playlist(entry.playlist.id)) } label: {
+                    PlaylistCoverCard(playlist: entry.playlist, badge: entry.provider,
+                                      badgeLabel: String(localized: "\(entry.playlist.trackCount) 首"),
+                                      showsPlayCount: false)
+                }
+                .buttonStyle(.interactiveCard)
+                .contextMenu { playlistMenu(entry) }
+            }
+        }
+        .padding(.horizontal, inset)
+        #endif
     }
 
     // MARK: - By platform
