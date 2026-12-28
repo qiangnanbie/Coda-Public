@@ -16,6 +16,8 @@ public final class CarPlayConnector: NSObject {
     // MARK: - State
 
     private weak var interfaceController: CPInterfaceController?
+
+    private weak var liveLyricsTemplate: CPListTemplate?
     private var tabBar: CPTabBarTemplate?
     private var recommendTab: CPListTemplate?
     private var curatedTab: CPListTemplate?

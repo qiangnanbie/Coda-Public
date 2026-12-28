@@ -760,7 +760,7 @@ public final class WidgetSyncBridge: ObservableObject {
         case "toggle-like":
             if let track = player.currentTrack {
                 Task { @MainActor [weak self] in
-                    await AccountStore.shared.toggleLike(track: track)
+                    await AccountStore.shared.toggleLike(trackID: track.id)
                     NowPlayingManager.shared.refreshLikeState()
                     self?.pushCurrentState(forceReload: true, reason: "cmd-toggle-like")
                 }

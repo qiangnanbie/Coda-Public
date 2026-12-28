@@ -372,6 +372,7 @@ final class PlayerService: ObservableObject {
     private var launchAutoPlayTask: Task<Void, Never>?
 
     @Published private(set) var isFMMode = false
+    @Published private(set) var isRecommendationPlayback = false
     /// The QQ listening mode FM is playing; nil is the regular FM feed.
     @Published private(set) var qqFMSceneID: String?
     @Published private(set) var fmUpcoming: [Track] = []
@@ -858,10 +859,6 @@ final class PlayerService: ObservableObject {
                 RunLog.error(.playback, "激活音频会话失败：\(error.localizedDescription)（当前类别=\(session.category.rawValue)）")
             }
         }
-        if SettingsManager.shared.lowPowerMode {
-            return "已同步《\(track.name)》到锁屏与车机（\(outputName)）；注意：当前处于轻量省电模式，锁屏全屏与动态封面会被暂停"
-        }
-        return "已恢复《\(track.name)》的锁屏封面、实时活动与车机同步（输出：\(outputName)）"
     }
 
     private func applyMixSetting() {
@@ -1142,12 +1139,13 @@ final class PlayerService: ObservableObject {
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
-              context: PlayContext? = nil) {
+              context: PlayContext? = nil, isRecommendation: Bool? = nil) {
         guard !tracks.isEmpty else { return }
         RunLog.info(.playback, "播放列表 \(tracks.count) 首，从 \(PlaybackDiagnostics.name(track ?? tracks[0])) 开始")
         tracks.forEach { PlatformCatalogStore.shared.restore($0) }
         if let context { recordRecent(context) }
         isFMMode = false
+        isRecommendationPlayback = isRecommendation ?? Self.inferRecommendationSource(source: source, context: context)
         queue = tracks
         self.source = source
         playNextList.removeAll()
@@ -1164,6 +1162,38 @@ final class PlayerService: ObservableObject {
         }
         startPlaying(activeQueue[currentIndex])
         qishuiContinuation.reset()
+    }
+
+    private static func inferRecommendationSource(source: PlaySource, context: PlayContext?) -> Bool {
+        if let context {
+            switch context.kind {
+            case .daily, .fm, .heartbeat: return true
+            default: break
+            }
+        }
+        return false
+    }
+
+    /// Resumes the current song after a route reset, widget command or launch auto-play.
+    func resumePlaybackReliably(reason: String) {
+        guard let track = currentTrack else { return }
+        guard !isPlaying else { return }
+        RunLog.info(.playback, "恢复播放（\(reason)）\(PlaybackDiagnostics.name(track)) at=\(Int(progress))")
+        if !engine.hasCurrentItem {
+            startPlaying(track, resumeAt: progress)
+            return
+        }
+        #if os(iOS)
+        ensureAudioSessionActiveForPlayback()
+        #endif
+        engine.play()
+        isPlaying = engine.state == .playing || engine.state == .loading
+        if !isPlaying {
+            startPlaying(track, resumeAt: progress)
+            return
+        }
+        scrobbleStartIfNeeded()
+        NowPlayingManager.shared.updateElapsed(progress, rate: Double(AudioStudioManager.shared.tuning.effectivePlaybackRate))
     }
 
     // MARK: - Unified 7-Mode Control & Playlist Switching
@@ -1747,7 +1777,6 @@ final class PlayerService: ObservableObject {
         cloudHistoryReporter.discontinuity()
         localHistory.discontinuity()
         for reporter in platformReporters { reporter.willSeek(position: engine.currentPlaybackTime ?? progress) }
-        let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
         zzTrace("seek target=\(target) item=\(engine.itemID != nil) state=\(engine.state) progress=\(progress)")
         progress = target
         NowPlayingMVController.shared.handlePlayerExplicitSeek(to: target, player: self)

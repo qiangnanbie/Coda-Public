@@ -1509,7 +1509,6 @@ struct NowPlayingLandscapeCinemaMVView: View {
 
                 // Center: Chorus + Prev / Play-Pause / Next
                 HStack(spacing: isCompact ? 12 : 18) {
-                    .help("一键直达歌曲高潮")
 
                     Button {
                         player.previous()

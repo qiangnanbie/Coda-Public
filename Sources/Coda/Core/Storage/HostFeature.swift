@@ -49,14 +49,24 @@ enum NavigationPreferences {
     static let orderKey = "settings.navigation.order"
     static let standard = "home,search,library"
 
+    private static func tab(from raw: String) -> IOSTab? {
+        switch raw {
+        case "home": return .home
+        case "explore": return .explore
+        case "search": return .search
+        case "library": return .library
+        default: return nil
+        }
+    }
+
     static func tabs(_ raw: String) -> [IOSTab] {
-        let tabs = raw.components(separatedBy: ",").compactMap(IOSTab.init(rawValue:))
+        let tabs = raw.components(separatedBy: ",").compactMap(tab(from:))
         guard tabs.count == 3, Set(tabs).count == 3 else { return [.home, .search, .library] }
         return tabs
     }
 
     static func launch(in defaults: UserDefaults = .standard) -> IOSTab {
         guard HostFeature.customNavigation.enabled(in: defaults) else { return .home }
-        return defaults.string(forKey: launchKey).flatMap(IOSTab.init(rawValue:)) ?? .home
+        return defaults.string(forKey: launchKey).flatMap(tab(from:)) ?? .home
     }
 }
