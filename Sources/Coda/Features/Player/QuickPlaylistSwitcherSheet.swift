@@ -10,6 +10,7 @@ struct QuickPlaylistSwitcherSheet: View {
     @EnvironmentObject private var player: PlayerService
     @EnvironmentObject private var account: AccountStore
     @ObservedObject private var merged = MergedCollectionStore.shared
+    @ObservedObject private var aggregate = AggregateMode.shared
     @ObservedObject private var localHistory = LocalPlaybackHistory.shared
     @ObservedObject private var roaming = MusicRoamingEngine.shared
     @Environment(\.dismiss) private var dismiss
@@ -21,6 +22,7 @@ struct QuickPlaylistSwitcherSheet: View {
     @State private var allLibraryCount = 0
     @State private var cachedAllLibraryTracks: [Track]?
     @State private var cachedFavoritesCount = 0
+    @State private var detent: PresentationDetent = .large
 
     private struct Entry: Identifiable {
         let id: String
@@ -101,6 +103,7 @@ struct QuickPlaylistSwitcherSheet: View {
         }
         .task {
             await localHistory.load()
+            await aggregate.refresh()
             let all = await roaming.collectAllUniqueLibraryTracks(including: player.queue)
             cachedAllLibraryTracks = all
             allLibraryCount = all.count
@@ -112,7 +115,7 @@ struct QuickPlaylistSwitcherSheet: View {
         #if os(macOS)
         .frame(width: 400, height: 540)
         #else
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $detent)
         .presentationDragIndicator(.visible)
         #endif
     }
@@ -421,28 +424,39 @@ struct QuickPlaylistSwitcherSheet: View {
             dismiss()
         })
 
-        // 7. Cloud User Playlists
-        for pl in account.userPlaylists {
-            if account.likedSongsPlaylist?.id == pl.id { continue }
-            let desc = ActivePlaylistDescriptor(
-                id: "playlist:\(pl.id)",
-                kind: .userPlaylist,
-                title: pl.name,
-                trackCount: pl.trackCount,
-                playlistNumericID: pl.id
-            )
-            let owner = pl.creator?.nickname ?? "云端歌单"
-            list.append(Entry(
-                id: desc.id,
-                descriptor: desc,
-                subtitle: owner,
-                icon: "music.note.list",
-                coverURL: pl.coverURL,
-                count: pl.trackCount,
-                group: .cloud
-            ) {
-                await switchToCloudPlaylist(summary: pl, descriptor: desc)
-            })
+        // 7. Every playlist across all signed-in / enabled platforms, so the
+        // switcher matches the full music library rather than only the
+        // currently active account.
+        var providers = aggregate.providers
+        if !providers.contains(account.provider), !account.userPlaylists.isEmpty {
+            providers.insert(account.provider, at: 0)
+        }
+        for provider in providers {
+            let playlists = aggregate.playlists(of: provider)
+            for pl in playlists {
+                if pl.isLikedSongsList { continue }
+                if provider == account.provider, account.likedSongsPlaylist?.id == pl.id { continue }
+                let desc = ActivePlaylistDescriptor(
+                    id: "playlist:\(pl.id)",
+                    kind: .userPlaylist,
+                    title: pl.name,
+                    trackCount: pl.trackCount,
+                    playlistNumericID: pl.id
+                )
+                let owner = pl.creator?.nickname ?? "云端歌单"
+                let subtitle = providers.count > 1 ? "\(provider.name) · \(owner)" : owner
+                list.append(Entry(
+                    id: "\(provider.rawValue):\(desc.id)",
+                    descriptor: desc,
+                    subtitle: subtitle,
+                    icon: "music.note.list",
+                    coverURL: pl.coverURL,
+                    count: pl.trackCount,
+                    group: .cloud
+                ) {
+                    await switchToCloudPlaylist(summary: pl, descriptor: desc)
+                })
+            }
         }
 
         return list
